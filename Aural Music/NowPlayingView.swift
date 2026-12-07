@@ -226,29 +226,79 @@ struct NowPlayingView: View {
     }
 
     private func syncedLyrics(_ lines: [LyricLine]) -> some View {
-        let currentTime = store.progress * store.trackDuration
-        let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.25 })
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(lines) { line in
-                        Text(line.text)
-                            .font(.system(size: line.id == activeIndex ? 19 : 16, weight: line.id == activeIndex ? .bold : .medium))
-                            .foregroundStyle(line.id == activeIndex ? .white : AuralPalette.muted.opacity(0.55))
-                            .lineSpacing(3)
-                            .animation(.easeInOut(duration: 0.25), value: activeIndex)
-                            .id(line.id)
+        ScrollViewReader { proxy in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !store.isPlaying)) { context in
+                let currentTime = liveTime(context.date)
+                let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.05 })
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(lines) { line in
+                            lyricLine(line, lines: lines, currentTime: currentTime, activeIndex: activeIndex)
+                                .id(line.id)
+                        }
+                    }
+                    .padding(24)
+                    .padding(.bottom, 40)
+                }
+                .onChange(of: activeIndex) { _, newIndex in
+                    guard let newIndex else { return }
+                    withAnimation(.easeInOut(duration: 0.4)) {
+                        proxy.scrollTo(newIndex, anchor: .center)
                     }
                 }
-                .padding(24)
-                .padding(.bottom, 40)
             }
-            .onChange(of: currentTime) { _, _ in
-                guard let activeIndex else { return }
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(activeIndex, anchor: .center)
-                }
+        }
+    }
+
+    private func liveTime(_ now: Date) -> Double {
+        let anchor = store.progress * store.trackDuration
+        guard store.isPlaying, store.trackDuration > 0 else { return anchor }
+        return min(max(anchor + now.timeIntervalSince(store.playbackAnchorDate), 0), store.trackDuration)
+    }
+
+    @ViewBuilder
+    private func lyricLine(_ line: LyricLine, lines: [LyricLine], currentTime: Double, activeIndex: Int?) -> some View {
+        if line.id == activeIndex {
+            let nextTime = lines.dropFirst(line.id + 1).first.map { $0.time } ?? store.trackDuration
+            let span = max(nextTime - line.time, 0.5)
+            let fill = min(max((currentTime - line.time) / span, 0), 1)
+            ZStack(alignment: .leading) {
+                Text(line.text)
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(AuralPalette.muted.opacity(0.45))
+                Text(line.text)
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [AuralPalette.lightBlue, AuralPalette.paleBlue],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .mask {
+                        if fill >= 0.999 {
+                            Rectangle().foregroundStyle(.white)
+                        } else {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .white, location: max(fill - 0.05, 0)),
+                                    .init(color: .clear, location: fill)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        }
+                    }
             }
+        } else {
+            Text(line.text)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(
+                    (activeIndex != nil && line.id < (activeIndex ?? -1))
+                        ? AuralPalette.muted.opacity(0.35)
+                        : AuralPalette.muted.opacity(0.55)
+                )
+                .lineSpacing(3)
         }
     }
 

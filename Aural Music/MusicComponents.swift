@@ -6,6 +6,8 @@ enum AuralPalette {
     static let elevated = Color(red: 0.12, green: 0.14, blue: 0.21)
     static let coral = Color(red: 1.0, green: 0.38, blue: 0.31)
     static let muted = Color(red: 0.62, green: 0.66, blue: 0.75)
+    static let lightBlue = Color(red: 0.30, green: 0.68, blue: 1.0)
+    static let paleBlue = Color(red: 0.66, green: 0.87, blue: 1.0)
 }
 
 struct ConnectLibraryButton: View {

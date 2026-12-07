@@ -56,6 +56,7 @@ final class MusicStore {
     var errorMessage: String?
     var progress = 0.0
     var trackDuration = 0.0
+    var playbackAnchorDate = Date()
 
     var currentTrack: Track? {
         guard let queueIndex, queue.indices.contains(queueIndex) else { return nil }
@@ -383,6 +384,7 @@ final class MusicStore {
         let seconds = min(max(fraction, 0), 1) * trackDuration
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
         progress = min(max(fraction, 0), 1)
+        playbackAnchorDate = Date()
     }
 
     // MARK: Lyrics
@@ -529,6 +531,7 @@ final class MusicStore {
         else { return }
         trackDuration = item.duration.seconds
         progress = min(max(currentTime / item.duration.seconds, 0), 1)
+        playbackAnchorDate = Date()
         updateNowPlayingInfo()
         if let track = currentTrack {
             loadLyricsIfNeeded(for: track, duration: item.duration.seconds)

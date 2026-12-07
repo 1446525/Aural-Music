@@ -72,8 +72,7 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 34)
                     .frame(maxWidth: .infinity)
             } else {
-                TrackArtwork(size: 300)
-                    .clipShape(.rect(cornerRadius: 28, style: .continuous))
+                TrackArtworkImage(track: track, store: store, size: 300, cornerRadius: 28)
                     .shadow(color: .black.opacity(0.28), radius: 28, y: 18)
                     .padding(.horizontal, 34)
                     .frame(maxWidth: .infinity)
@@ -141,16 +140,7 @@ struct NowPlayingView: View {
                 .accessibilityLabel("Next track")
             }
 
-            Spacer(minLength: 32)
-
-            HStack(spacing: 8) {
-                Image(systemName: "waveform")
-                Text("AURAL · NO ADS, JUST MUSIC")
-                    .tracking(1.1)
-            }
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(AuralPalette.muted.opacity(0.75))
-            .padding(.bottom, 28)
+            Spacer(minLength: 40)
         }
         .background(AuralPalette.background.ignoresSafeArea())
         .presentationDragIndicator(.visible)
@@ -197,7 +187,7 @@ struct NowPlayingView: View {
             } else if let lyrics = store.lyrics {
                 switch lyrics {
                 case .synced(let lines):
-                    syncedLyrics(lines)
+                    singleLineLyrics(lines)
                 case .plain(let text):
                     ScrollView {
                         Text(text)
@@ -225,29 +215,61 @@ struct NowPlayingView: View {
         .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
-    private func syncedLyrics(_ lines: [LyricLine]) -> some View {
-        ScrollViewReader { proxy in
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !store.isPlaying)) { context in
-                let currentTime = liveTime(context.date)
-                let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.05 })
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        ForEach(lines) { line in
-                            lyricLine(line, lines: lines, currentTime: currentTime, activeIndex: activeIndex)
-                                .id(line.id)
-                        }
-                    }
-                    .padding(24)
-                    .padding(.bottom, 40)
-                }
-                .onChange(of: activeIndex) { _, newIndex in
-                    guard let newIndex else { return }
-                    withAnimation(.easeInOut(duration: 0.4)) {
-                        proxy.scrollTo(newIndex, anchor: .center)
-                    }
+    private func singleLineLyrics(_ lines: [LyricLine]) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !store.isPlaying)) { context in
+            let currentTime = liveTime(context.date)
+            let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.05 })
+            ZStack {
+                if let activeIndex,
+                   let line = lines.dropFirst(activeIndex).first {
+                    fillLine(line, lines: lines, currentIndex: activeIndex, currentTime: currentTime)
+                } else if let upcoming = lines.first(where: { $0.time > currentTime }) {
+                    Text(upcoming.text)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(AuralPalette.muted.opacity(0.5))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.easeInOut(duration: 0.25), value: activeIndex)
         }
+    }
+
+    private func fillLine(_ line: LyricLine, lines: [LyricLine], currentIndex: Int, currentTime: Double) -> some View {
+        let nextTime = lines.dropFirst(currentIndex + 1).first.map { $0.time } ?? store.trackDuration
+        let span = max(nextTime - line.time, 0.5)
+        let fill = min(max((currentTime - line.time) / span, 0), 1)
+        return ZStack {
+            Text(line.text)
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .foregroundStyle(AuralPalette.muted.opacity(0.4))
+            Text(line.text)
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [AuralPalette.lightBlue, AuralPalette.paleBlue],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .mask {
+                    if fill >= 0.999 {
+                        Rectangle().foregroundStyle(.white)
+                    } else {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white, location: max(fill - 0.05, 0)),
+                                .init(color: .clear, location: fill)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                }
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 8)
     }
 
     private func liveTime(_ now: Date) -> Double {

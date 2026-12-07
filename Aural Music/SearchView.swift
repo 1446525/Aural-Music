@@ -93,6 +93,7 @@ struct SearchView: View {
                 } else {
                     ForEach(store.tracks) { track in
                         TrackRow(
+                            store: store,
                             track: track,
                             isFavorite: store.isFavorite(track),
                             onPlay: { store.play(track, from: store.tracks) },
@@ -123,6 +124,7 @@ struct SearchView: View {
                     .foregroundStyle(AuralPalette.muted)
                 ForEach(results) { track in
                     TrackRow(
+                        store: store,
                         track: track,
                         isFavorite: store.isFavorite(track),
                         onPlay: { store.play(track, from: results) },

@@ -54,7 +54,38 @@ struct TrackArtwork: View {
     }
 }
 
+struct TrackArtworkImage: View {
+    let track: Track
+    let store: MusicStore
+    var size: CGFloat
+    var cornerRadius: CGFloat? = nil
+
+    var body: some View {
+        Group {
+            if let image = store.artwork(for: track) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    AuralPalette.elevated
+                    Image(systemName: "waveform")
+                        .font(.system(size: size * 0.3, weight: .medium))
+                        .foregroundStyle(AuralPalette.coral)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(.rect(cornerRadius: cornerRadius ?? size * 0.17, style: .continuous))
+        .task(id: track.id) {
+            await store.loadArtwork(for: track)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct TrackRow: View {
+    let store: MusicStore
     let track: Track
     let isFavorite: Bool
     let onPlay: () -> Void
@@ -64,7 +95,7 @@ struct TrackRow: View {
         HStack(spacing: 12) {
             Button(action: onPlay) {
                 HStack(spacing: 12) {
-                    TrackArtwork(size: 54)
+                    TrackArtworkImage(track: track, store: store, size: 54)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title)
                             .font(.system(size: 15, weight: .semibold))
@@ -98,6 +129,7 @@ struct TrackRow: View {
 }
 
 struct MiniPlayer: View {
+    let store: MusicStore
     let track: Track
     let isPlaying: Bool
     let onExpand: () -> Void
@@ -107,7 +139,7 @@ struct MiniPlayer: View {
         HStack(spacing: 12) {
             Button(action: onExpand) {
                 HStack(spacing: 10) {
-                    TrackArtwork(size: 40)
+                    TrackArtworkImage(track: track, store: store, size: 40)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
                             .font(.system(size: 13, weight: .semibold))

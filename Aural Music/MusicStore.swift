@@ -521,6 +521,70 @@ final class MusicStore {
         return minutes * 60 + seconds
     }
 
+    // MARK: Cover art
+
+    var artworkImages: [String: UIImage] = [:]
+    @ObservationIgnored private var artworkLoading: Set<String> = []
+
+    func artwork(for track: Track) -> UIImage? {
+        artworkImages[track.id]
+    }
+
+    func loadArtwork(for track: Track) async {
+        guard artworkImages[track.id] == nil, !artworkLoading.contains(track.id) else { return }
+        artworkLoading.insert(track.id)
+        defer { artworkLoading.remove(track.id) }
+        let embedded = await Self.embeddedArtwork(for: track)
+        var image = embedded
+        if image == nil {
+            image = await Self.itunesArtwork(for: track)
+        }
+        if let image {
+            artworkImages[track.id] = image
+            updateNowPlayingInfo()
+        }
+    }
+
+    private static func embeddedArtwork(for track: Track) async -> UIImage? {
+        let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
+        guard let metadata = try? await asset.load(.metadata) else { return nil }
+        for item in metadata where item.commonKey?.rawValue == AVMetadataKey.commonKeyArtwork.rawValue {
+            if let data = try? await item.load(.dataValue), let image = UIImage(data: data) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    private static func itunesArtwork(for track: Track) async -> UIImage? {
+        let display = cleanedDisplayTrack(track)
+        guard let term = "\(display.artist) \(display.title)"
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(term)&entity=song&limit=1") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+
+        struct ITunesResponse: Decodable {
+            struct Result: Decodable { let artworkUrl100: String? }
+            let results: [Result]
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(ITunesResponse.self, from: data),
+                  var artworkURL = decoded.results.first?.artworkUrl100 else { return nil }
+            artworkURL = artworkURL.replacingOccurrences(of: "100x100", with: "600x600")
+            guard let imageURL = URL(string: artworkURL) else { return nil }
+            let (imageData, imageResponse) = try await URLSession.shared.data(from: imageURL)
+            guard (imageResponse as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return UIImage(data: imageData)
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: Observers
 
     private func updateProgress(currentTime: Double) {
@@ -605,8 +669,10 @@ final class MusicStore {
         if let track = currentTrack {
             info[MPMediaItemPropertyTitle] = track.title
             info[MPMediaItemPropertyArtist] = track.artist
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: placeholderArtwork().size) { _ in
-                self.placeholderArtwork()
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                boundsSize: artworkImages[track.id]?.size ?? placeholderArtwork().size
+            ) { _ in
+                self.artworkImages[track.id] ?? self.placeholderArtwork()
             }
         }
         if trackDuration > 0 {

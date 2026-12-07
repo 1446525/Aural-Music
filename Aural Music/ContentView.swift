@@ -28,6 +28,7 @@ struct ContentView: View {
         .tabViewBottomAccessory {
             if let track = store.currentTrack {
                 MiniPlayer(
+                    store: store,
                     track: track,
                     isPlaying: store.isPlaying,
                     onExpand: { isNowPlayingPresented = true },

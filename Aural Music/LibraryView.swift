@@ -66,41 +66,13 @@ struct LibraryView: View {
         } else {
             VStack(spacing: 12) {
                 ForEach(store.favorites) { track in
-                    HStack(spacing: 12) {
-                        Button {
-                            store.play(track, from: store.favorites)
-                        } label: {
-                            HStack(spacing: 12) {
-                                TrackArtwork(size: 54)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(track.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Text(track.artist)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(AuralPalette.muted)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Play \(track.title) by \(track.artist)")
-
-                        Spacer(minLength: 4)
-
-                        Button {
-                            store.toggleFavorite(track)
-                        } label: {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 17, weight: .medium))
-                                .foregroundStyle(AuralPalette.coral)
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Remove \(track.title) from favorites")
-                    }
+                    TrackRow(
+                        store: store,
+                        track: track,
+                        isFavorite: true,
+                        onPlay: { store.play(track, from: store.favorites) },
+                        onFavorite: { store.toggleFavorite(track) }
+                    )
                 }
             }
         }
@@ -118,6 +90,7 @@ struct LibraryView: View {
             VStack(spacing: 10) {
                 ForEach(store.tracks) { track in
                     TrackRow(
+                        store: store,
                         track: track,
                         isFavorite: store.isFavorite(track),
                         onPlay: { store.play(track, from: store.tracks) },

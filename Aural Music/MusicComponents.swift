@@ -1,4 +1,3 @@
-import MusicKit
 import SwiftUI
 
 enum AuralPalette {
@@ -9,21 +8,21 @@ enum AuralPalette {
     static let muted = Color(red: 0.62, green: 0.66, blue: 0.75)
 }
 
-struct ConnectAppleMusicButton: View {
+struct ConnectLibraryButton: View {
     let store: MusicStore
 
     var body: some View {
         Button {
-            Task { await store.connectAppleMusic() }
+            Task { await store.connect() }
         } label: {
             HStack(spacing: 10) {
                 if store.isConnecting {
                     ProgressView().tint(.white)
                 } else {
-                    Image(systemName: "apple.logo")
+                    Image(systemName: "cloud.fill")
                         .font(.system(size: 16, weight: .semibold))
                 }
-                Text(store.isConnecting ? "Connecting…" : "Connect Apple Music")
+                Text(store.isConnecting ? "Connecting…" : "Connect Library")
                     .font(.system(size: 16, weight: .semibold))
             }
             .foregroundStyle(.white)
@@ -33,26 +32,19 @@ struct ConnectAppleMusicButton: View {
         }
         .buttonStyle(.plain)
         .disabled(store.isConnecting)
-        .accessibilityHint("Allows Aural to search and play your Apple Music catalog")
+        .accessibilityHint("Streams your own MP3 collection from your private GitHub library")
     }
 }
 
-struct AlbumArtwork: View {
-    let artwork: Artwork?
-    var size: CGFloat = 56
+struct TrackArtwork: View {
+    var size: CGFloat = 54
 
     var body: some View {
-        Group {
-            if let artwork {
-                ArtworkImage(artwork, width: size, height: size)
-            } else {
-                ZStack {
-                    AuralPalette.elevated
-                    Image(systemName: "waveform")
-                        .font(.system(size: size * 0.34, weight: .medium))
-                        .foregroundStyle(AuralPalette.coral)
-                }
-            }
+        ZStack {
+            AuralPalette.elevated
+            Image(systemName: "waveform")
+                .font(.system(size: size * 0.34, weight: .medium))
+                .foregroundStyle(AuralPalette.coral)
         }
         .frame(width: size, height: size)
         .clipShape(.rect(cornerRadius: size * 0.17))
@@ -60,8 +52,8 @@ struct AlbumArtwork: View {
     }
 }
 
-struct SongRow: View {
-    let song: Song
+struct TrackRow: View {
+    let track: Track
     let isFavorite: Bool
     let onPlay: () -> Void
     let onFavorite: () -> Void
@@ -70,13 +62,13 @@ struct SongRow: View {
         HStack(spacing: 12) {
             Button(action: onPlay) {
                 HStack(spacing: 12) {
-                    AlbumArtwork(artwork: song.artwork, size: 54)
+                    TrackArtwork(size: 54)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(song.title)
+                        Text(track.title)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(song.artistName)
+                        Text(track.artist)
                             .font(.system(size: 13))
                             .foregroundStyle(AuralPalette.muted)
                             .lineLimit(1)
@@ -85,7 +77,7 @@ struct SongRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Play \(song.title) by \(song.artistName)")
+            .accessibilityLabel("Play \(track.title) by \(track.artist)")
 
             Spacer(minLength: 4)
 
@@ -103,27 +95,8 @@ struct SongRow: View {
     }
 }
 
-struct SavedTrackArtwork: View {
-    let urlString: String?
-
-    var body: some View {
-        AsyncImage(url: urlString.flatMap(URL.init(string:))) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            ZStack {
-                AuralPalette.elevated
-                Image(systemName: "waveform")
-                    .foregroundStyle(AuralPalette.coral)
-            }
-        }
-        .frame(width: 54, height: 54)
-        .clipShape(.rect(cornerRadius: 9))
-        .accessibilityHidden(true)
-    }
-}
-
 struct MiniPlayer: View {
-    let song: Song
+    let track: Track
     let isPlaying: Bool
     let onExpand: () -> Void
     let onPlayPause: () -> Void
@@ -132,13 +105,13 @@ struct MiniPlayer: View {
         HStack(spacing: 12) {
             Button(action: onExpand) {
                 HStack(spacing: 10) {
-                    AlbumArtwork(artwork: song.artwork, size: 40)
+                    TrackArtwork(size: 40)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(song.title)
+                        Text(track.title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(song.artistName)
+                        Text(track.artist)
                             .font(.system(size: 11))
                             .foregroundStyle(AuralPalette.muted)
                             .lineLimit(1)
@@ -147,7 +120,7 @@ struct MiniPlayer: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Show now playing: \(song.title)")
+            .accessibilityLabel("Show now playing: \(track.title)")
 
             Spacer(minLength: 4)
 
@@ -166,5 +139,33 @@ struct MiniPlayer: View {
         .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .padding(.horizontal, 10)
         .padding(.bottom, 4)
+    }
+}
+
+struct EmptyCollectionCard: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 25, weight: .medium))
+                .foregroundStyle(AuralPalette.coral)
+                .frame(width: 58, height: 58)
+                .background(AuralPalette.elevated, in: Circle())
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(subtitle)
+                .font(.system(size: 14))
+                .foregroundStyle(AuralPalette.muted)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 34)
+        .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }

@@ -1,35 +1,36 @@
-import MusicKit
 import SwiftUI
 
 struct SearchView: View {
     let store: MusicStore
     @State private var query = ""
 
-    private let suggestions = ["Chappell Roan", "SZA", "Daft Punk", "The Weeknd"]
+    private var results: [Track] {
+        store.search(query)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("Find your next favorite.")
+                    Text("Find it fast.")
                         .font(.system(size: 30, weight: .bold, design: .rounded))
                         .tracking(-0.6)
                         .foregroundStyle(.white)
-                    Text("Search Apple Music's catalog.")
+                    Text("Search your own collection.")
                         .font(.system(size: 15))
                         .foregroundStyle(AuralPalette.muted)
                 }
 
-                if store.isAuthorized {
+                if store.isConnected {
                     searchField
                     resultsContent
                 } else {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text("Connect once, then search millions of songs and artists from your Apple Music catalog.")
+                        Text("Connect once, then search every track in your library.")
                             .font(.system(size: 15))
                             .foregroundStyle(AuralPalette.muted)
                             .lineSpacing(4)
-                        ConnectAppleMusicButton(store: store)
+                        ConnectLibraryButton(store: store)
                     }
                     .padding(20)
                     .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -42,14 +43,10 @@ struct SearchView: View {
         .background(AuralPalette.background.ignoresSafeArea())
         .scrollIndicators(.hidden)
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: query) {
-            guard store.isAuthorized, query.trimmingCharacters(in: .whitespacesAndNewlines).count > 1 else {
-                store.searchResults = []
-                return
+        .task {
+            if !store.isConnected && store.tracks.isEmpty {
+                await store.connect()
             }
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled else { return }
-            await store.searchCatalog(query)
         }
     }
 
@@ -57,7 +54,7 @@ struct SearchView: View {
         HStack(spacing: 11) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(AuralPalette.muted)
-            TextField("Songs, artists, albums", text: $query)
+            TextField("Songs, artists", text: $query)
                 .font(.system(size: 16))
                 .foregroundStyle(.white)
                 .textInputAutocapitalization(.never)
@@ -81,25 +78,35 @@ struct SearchView: View {
 
     @ViewBuilder
     private var resultsContent: some View {
-        if query.isEmpty {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("A few places to start")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                FlowChips(items: suggestions) { query = $0 }
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("YOUR COLLECTION")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.5)
+                    .foregroundStyle(AuralPalette.muted)
+                if store.tracks.isEmpty {
+                    EmptyCollectionCard(
+                        icon: "music.note",
+                        title: "No tracks yet",
+                        subtitle: "Upload audio files to the music folder of the Aural-Music repo on GitHub."
+                    )
+                } else {
+                    ForEach(store.tracks) { track in
+                        TrackRow(
+                            track: track,
+                            isFavorite: store.isFavorite(track),
+                            onPlay: { store.play(track, from: store.tracks) },
+                            onFavorite: { store.toggleFavorite(track) }
+                        )
+                    }
+                }
             }
-            .padding(.top, 4)
-        } else if store.isSearching {
-            ProgressView()
-                .tint(AuralPalette.coral)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 32)
-        } else if store.searchResults.isEmpty {
+        } else if results.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "music.note.magnifyingglass")
                     .font(.system(size: 30))
                     .foregroundStyle(AuralPalette.coral)
-                Text("No tracks found yet")
+                Text("No tracks found")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
                 Text("Try another artist or song title.")
@@ -110,42 +117,18 @@ struct SearchView: View {
             .padding(.top, 42)
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                Text("SONGS")
+                Text("RESULTS")
                     .font(.system(size: 11, weight: .bold))
                     .tracking(1.5)
                     .foregroundStyle(AuralPalette.muted)
-                ForEach(store.searchResults) { song in
-                    SongRow(
-                        song: song,
-                        isFavorite: store.isFavorite(song),
-                        onPlay: { Task { await store.play(song, from: store.searchResults) } },
-                        onFavorite: { store.toggleFavorite(song) }
+                ForEach(results) { track in
+                    TrackRow(
+                        track: track,
+                        isFavorite: store.isFavorite(track),
+                        onPlay: { store.play(track, from: results) },
+                        onFavorite: { store.toggleFavorite(track) }
                     )
                 }
-            }
-        }
-    }
-}
-
-private struct FlowChips: View {
-    let items: [String]
-    let onSelect: (String) -> Void
-
-    var body: some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
-            ForEach(items, id: \.self) { item in
-                Button {
-                    onSelect(item)
-                } label: {
-                    Text(item)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 13)
-                        .background(AuralPalette.surface, in: Capsule())
-                }
-                .buttonStyle(.plain)
             }
         }
     }

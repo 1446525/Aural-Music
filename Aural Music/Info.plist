@@ -19,8 +19,6 @@
 		<integer>1</integer>
 		<integer>2</integer>
 	</array>
-	<key>NSAppleMusicUsageDescription</key>
-	<string>Aural uses Apple Music to search your catalog, show your library, and play music you choose.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations~ipad</key>

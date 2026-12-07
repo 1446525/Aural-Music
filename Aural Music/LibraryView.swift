@@ -1,4 +1,3 @@
-import MusicKit
 import SwiftUI
 
 struct LibraryView: View {
@@ -18,12 +17,12 @@ struct LibraryView: View {
                         .foregroundStyle(AuralPalette.muted)
                 }
 
-                if !store.isAuthorized {
+                if !store.isConnected {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text("Connect Apple Music to see your library and save favorites here.")
+                        Text("Connect to your GitHub library to save favorites here.")
                             .font(.system(size: 15))
                             .foregroundStyle(AuralPalette.muted)
-                        ConnectAppleMusicButton(store: store)
+                        ConnectLibraryButton(store: store)
                     }
                     .padding(20)
                     .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -38,7 +37,7 @@ struct LibraryView: View {
                     if selection == .favorites {
                         favoritesContent
                     } else {
-                        appleMusicLibraryContent
+                        allTracksContent
                     }
                 }
             }
@@ -50,15 +49,15 @@ struct LibraryView: View {
         .scrollIndicators(.hidden)
         .toolbar(.hidden, for: .navigationBar)
         .task {
-            if store.isAuthorized && store.librarySongs.isEmpty {
-                await store.loadLibrary()
+            if !store.isConnected && store.tracks.isEmpty {
+                await store.connect()
             }
         }
     }
 
     @ViewBuilder
     private var favoritesContent: some View {
-        if store.savedTracks.isEmpty {
+        if store.favorites.isEmpty {
             EmptyCollectionCard(
                 icon: "heart",
                 title: "Your favorites live here",
@@ -66,13 +65,13 @@ struct LibraryView: View {
             )
         } else {
             VStack(spacing: 12) {
-                ForEach(store.savedTracks) { track in
+                ForEach(store.favorites) { track in
                     HStack(spacing: 12) {
                         Button {
-                            Task { await store.play(track) }
+                            store.play(track, from: store.favorites)
                         } label: {
                             HStack(spacing: 12) {
-                                SavedTrackArtwork(urlString: track.artworkURL)
+                                TrackArtwork(size: 54)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(track.title)
                                         .font(.system(size: 15, weight: .semibold))
@@ -92,7 +91,7 @@ struct LibraryView: View {
                         Spacer(minLength: 4)
 
                         Button {
-                            store.removeFavorite(track)
+                            store.toggleFavorite(track)
                         } label: {
                             Image(systemName: "heart.fill")
                                 .font(.system(size: 17, weight: .medium))
@@ -108,27 +107,21 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
-    private var appleMusicLibraryContent: some View {
-        if store.isLoadingLibrary {
-            ProgressView("Loading your library…")
-                .tint(AuralPalette.coral)
-                .foregroundStyle(AuralPalette.muted)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 36)
-        } else if store.librarySongs.isEmpty {
+    private var allTracksContent: some View {
+        if store.tracks.isEmpty {
             EmptyCollectionCard(
                 icon: "music.note.list",
                 title: "No songs found",
-                subtitle: "Your Apple Music library will show up here once it has tracks."
+                subtitle: "Upload audio files to the music folder of the Aural-Music repo on GitHub, then connect again."
             )
         } else {
             VStack(spacing: 10) {
-                ForEach(store.librarySongs) { song in
-                    SongRow(
-                        song: song,
-                        isFavorite: store.isFavorite(song),
-                        onPlay: { Task { await store.play(song, from: store.librarySongs) } },
-                        onFavorite: { store.toggleFavorite(song) }
+                ForEach(store.tracks) { track in
+                    TrackRow(
+                        track: track,
+                        isFavorite: store.isFavorite(track),
+                        onPlay: { store.play(track, from: store.tracks) },
+                        onFavorite: { store.toggleFavorite(track) }
                     )
                 }
             }
@@ -138,36 +131,8 @@ struct LibraryView: View {
 
 private enum LibrarySection: String, CaseIterable, Identifiable {
     case favorites
-    case appleMusic
+    case allTracks
 
     var id: String { rawValue }
-    var title: String { self == .favorites ? "Favorites" : "Apple Music" }
-}
-
-private struct EmptyCollectionCard: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 25, weight: .medium))
-                .foregroundStyle(AuralPalette.coral)
-                .frame(width: 58, height: 58)
-                .background(AuralPalette.elevated, in: Circle())
-            Text(title)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-            Text(subtitle)
-                .font(.system(size: 14))
-                .foregroundStyle(AuralPalette.muted)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 26)
-        .padding(.vertical, 34)
-        .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
+    var title: String { self == .favorites ? "Favorites" : "All Tracks" }
 }

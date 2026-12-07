@@ -1,213 +1,252 @@
+import AVFoundation
+import Combine
 import Foundation
-import MusicKit
 import Observation
 
-struct SavedTrack: Codable, Identifiable, Hashable {
+struct Track: Codable, Identifiable, Hashable {
     let id: String
     let title: String
     let artist: String
-    let artworkURL: String?
+}
 
-    init(song: Song) {
-        id = song.id.rawValue
-        title = song.title
-        artist = song.artistName
-        artworkURL = song.artwork?.url(width: 500, height: 500)?.absoluteString
-    }
+private struct GitHubContent: Decodable {
+    let name: String
+    let type: String
 }
 
 @MainActor
 @Observable
 final class MusicStore {
-    private static let savedTracksKey = "aural.savedTracks"
+    // Music streams from the music/ folder of the private GitHub repo.
+    private static let repoOwner = "1446525"
+    private static let repoName = "Aural-Music"
+    private static let branch = "main"
+    private static let musicFolder = "music"
+    private static let tokenKey = "GITHUB_MUSIC_TOKEN"
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
+    private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
-    private let player = ApplicationMusicPlayer.shared
+    private static let favoritesKey = "aural.favorites"
 
-    var authorizationStatus = MusicAuthorization.currentStatus
+    let player = AVPlayer()
+
+    var tracks: [Track] = []
+    var favorites: [Track] = []
+    var queue: [Track] = []
+    var queueIndex: Int?
+
     var isConnecting = false
-    var canPlayCatalogContent = false
-    var featuredSongs: [Song] = []
-    var searchResults: [Song] = []
-    var librarySongs: [Song] = []
-    var savedTracks: [SavedTrack] = []
-    var currentSong: Song?
+    var isConnected = false
+    var isPlaying = false
     var errorMessage: String?
-    var isSearching = false
-    var isLoadingLibrary = false
+    var progress = 0.0
+    var trackDuration = 0.0
 
-    var isAuthorized: Bool {
-        authorizationStatus == .authorized
+    var currentTrack: Track? {
+        guard let queueIndex, queue.indices.contains(queueIndex) else { return nil }
+        return queue[queueIndex]
     }
 
+    private var statusCancellable: AnyCancellable?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.savedTracksKey),
-           let tracks = try? JSONDecoder().decode([SavedTrack].self, from: data) {
-            savedTracks = tracks
+        if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
+           let saved = try? JSONDecoder().decode([Track].self, from: data) {
+            favorites = saved
+        }
+
+        statusCancellable = player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                self?.isPlaying = status == .playing
+            }
+
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            Task { @MainActor in
+                self?.updateProgress(currentTime: time.seconds)
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleTrackEnd()
+            }
         }
     }
 
-    func connectAppleMusic() async {
+    // MARK: Connecting
+
+    func connect() async {
         guard !isConnecting else { return }
         isConnecting = true
         defer { isConnecting = false }
 
-        authorizationStatus = await MusicAuthorization.request()
-        guard isAuthorized else {
-            errorMessage = "Apple Music access is off. You can enable it in Settings."
-            return
-        }
-
-        await refreshSubscription()
-        await loadFeaturedSongs()
-        await loadLibrary()
-    }
-
-    func refreshSubscription() async {
-        do {
-            let subscription = try await MusicSubscription.current
-            canPlayCatalogContent = subscription.canPlayCatalogContent
-        } catch {
-            canPlayCatalogContent = false
-        }
-    }
-
-    func loadFeaturedSongs() async {
-        guard isAuthorized else { return }
-        do {
-            var request = MusicCatalogChartsRequest(types: [Song.self])
-            request.limit = 12
-            let response = try await request.response()
-            featuredSongs = Array(response.songCharts.first?.items ?? [])
-        } catch {
-            featuredSongs = []
-        }
-    }
-
-    func searchCatalog(_ term: String) async {
-        guard isAuthorized, !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            searchResults = []
-            return
-        }
-
-        isSearching = true
-        defer { isSearching = false }
-        do {
-            var request = MusicCatalogSearchRequest(term: term, types: [Song.self])
-            request.limit = 30
-            let response = try await request.response()
-            searchResults = Array(response.songs)
-            errorMessage = nil
-        } catch {
-            errorMessage = "Search couldn't load right now. Check your connection and try again."
-            searchResults = []
-        }
-    }
-
-    func loadLibrary() async {
-        guard isAuthorized else { return }
-        isLoadingLibrary = true
-        defer { isLoadingLibrary = false }
-        do {
-            let response = try await MusicLibraryRequest<Song>().response()
-            librarySongs = Array(response.items)
-        } catch {
-            errorMessage = "Your Apple Music library couldn't be loaded."
-        }
-    }
-
-    func isFavorite(_ song: Song) -> Bool {
-        savedTracks.contains { $0.id == song.id.rawValue }
-    }
-
-    func toggleFavorite(_ song: Song) {
-        let track = SavedTrack(song: song)
-        if let index = savedTracks.firstIndex(where: { $0.id == track.id }) {
-            savedTracks.remove(at: index)
-        } else {
-            savedTracks.insert(track, at: 0)
-        }
-        persistSavedTracks()
-    }
-
-    func removeFavorite(_ track: SavedTrack) {
-        savedTracks.removeAll { $0.id == track.id }
-        persistSavedTracks()
-    }
-
-    func play(_ song: Song, from songs: [Song]) async {
-        guard isAuthorized else {
-            errorMessage = "Connect Apple Music before playing a track."
-            return
-        }
-        guard canPlayCatalogContent else {
-            errorMessage = "An active Apple Music subscription is needed to play full tracks. You can still explore and save music here."
-            return
-        }
-
-        let queue = songs.isEmpty ? [song] : songs
-        player.queue = ApplicationMusicPlayer.Queue(for: queue, startingAt: song)
-        do {
-            try await player.play()
-            currentSong = song
-            errorMessage = nil
-        } catch {
-            errorMessage = "Playback couldn't start. Try again in a moment."
-        }
-    }
-
-    func play(_ track: SavedTrack) async {
-        guard isAuthorized else { return }
-        guard canPlayCatalogContent else {
-            errorMessage = "An active Apple Music subscription is needed to play full tracks."
+        guard let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty else {
+            errorMessage = "A GitHub music token is needed to connect. Add it in the app's key settings and try again."
             return
         }
 
         do {
-            let request = MusicCatalogResourceRequest<Song>(
-                matching: \.id,
-                equalTo: MusicItemID(rawValue: track.id)
-            )
-            let response = try await request.response()
-            guard let song = response.items.first else {
-                errorMessage = "That track is no longer available in the catalog."
+            var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repoOwner)/\(Self.repoName)/contents/\(Self.musicFolder)")!)
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("Aural", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                errorMessage = "GitHub couldn't list your music folder. Check that the token has read access to the \(Self.repoName) repo."
                 return
             }
-            await play(song, from: [song])
+            let entries = try JSONDecoder().decode([GitHubContent].self, from: data)
+            tracks = entries
+                .filter { entry in
+                    guard entry.type == "file" else { return false }
+                    let extensionPart = entry.name.split(separator: ".").last.map(String.init)?.lowercased() ?? ""
+                    return Self.audioExtensions.contains(extensionPart)
+                }
+                .map { Self.parsedTrack(named: $0.name) }
+                .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            isConnected = true
+            errorMessage = nil
         } catch {
-            errorMessage = "That saved track couldn't be found right now."
+            errorMessage = "Couldn't reach your GitHub library. Check your connection and try again."
         }
     }
 
-    func togglePlayback() async {
-        if player.state.playbackStatus == .playing {
-            player.pause()
+    private static func parsedTrack(named fileName: String) -> Track {
+        let withoutExtension = fileName.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
+        let parts = withoutExtension.components(separatedBy: " - ")
+        if parts.count >= 2 {
+            return Track(
+                id: fileName,
+                title: parts.dropFirst().joined(separator: " - ").trimmingCharacters(in: .whitespaces),
+                artist: parts[0].trimmingCharacters(in: .whitespaces)
+            )
+        }
+        return Track(id: fileName, title: withoutExtension.trimmingCharacters(in: .whitespaces), artist: "Unknown artist")
+    }
+
+    // MARK: Search
+
+    func search(_ term: String) -> [Track] {
+        let query = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return [] }
+        return tracks.filter {
+            $0.title.lowercased().contains(query) || $0.artist.lowercased().contains(query)
+        }
+    }
+
+    // MARK: Favorites
+
+    func isFavorite(_ track: Track) -> Bool {
+        favorites.contains { $0.id == track.id }
+    }
+
+    func toggleFavorite(_ track: Track) {
+        if let index = favorites.firstIndex(where: { $0.id == track.id }) {
+            favorites.remove(at: index)
         } else {
-            do {
-                try await player.play()
-            } catch {
-                errorMessage = "Playback couldn't resume. Try again in a moment."
-            }
+            favorites.insert(track, at: 0)
+        }
+        persistFavorites()
+    }
+
+    private func persistFavorites() {
+        guard let data = try? JSONEncoder().encode(favorites) else { return }
+        UserDefaults.standard.set(data, forKey: Self.favoritesKey)
+    }
+
+    // MARK: Playback
+
+    func play(_ track: Track, from list: [Track]) {
+        let source = list.isEmpty ? [track] : list
+        guard let index = source.firstIndex(where: { $0.id == track.id }) else { return }
+        queue = source
+        queueIndex = index
+        startCurrentTrack()
+    }
+
+    private func startCurrentTrack() {
+        guard let track = currentTrack else { return }
+        progress = 0
+        trackDuration = 0
+        var headers: [String: String] = ["User-Agent": "Aural"]
+        if let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty {
+            headers["Authorization"] = "Bearer \(token)"
+        }
+        let asset = AVURLAsset(url: streamURL(for: track), options: [Self.httpHeaderFieldsKey: headers])
+        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        player.play()
+    }
+
+    func streamURL(for track: Track) -> URL {
+        var components = URLComponents(string: "https://raw.githubusercontent.com/\(Self.repoOwner)/\(Self.repoName)/\(Self.branch)/\(Self.musicFolder)")!
+        components.path += "/\(track.id)"
+        return components.url!
+    }
+
+    func togglePlayback() {
+        if player.timeControlStatus == .playing {
+            player.pause()
+        } else if player.currentItem != nil {
+            player.play()
+        } else if let first = queue.first ?? tracks.first {
+            play(first, from: queue.isEmpty ? tracks : queue)
         }
     }
 
-    func skipToPrevious() async {
-        do {
-            try await player.skipToPreviousEntry()
-        } catch {
-            errorMessage = "There isn't a previous track in this queue yet."
-        }
-    }
-
-    func skipToNext() async {
-        do {
-            try await player.skipToNextEntry()
-        } catch {
+    func skipToNext() {
+        guard let queueIndex, queueIndex + 1 < queue.count else {
             errorMessage = "There isn't another track in this queue yet."
+            return
         }
+        self.queueIndex = queueIndex + 1
+        startCurrentTrack()
     }
 
-    private func persistSavedTracks() {
-        guard let data = try? JSONEncoder().encode(savedTracks) else { return }
-        UserDefaults.standard.set(data, forKey: Self.savedTracksKey)
+    func skipToPrevious() {
+        guard let queueIndex, queueIndex > 0 else {
+            errorMessage = "There isn't a previous track in this queue yet."
+            return
+        }
+        self.queueIndex = queueIndex - 1
+        startCurrentTrack()
+    }
+
+    func seek(to fraction: Double) {
+        guard trackDuration > 0 else { return }
+        let seconds = min(max(fraction, 0), 1) * trackDuration
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        progress = min(max(fraction, 0), 1)
+    }
+
+    // MARK: Observers
+
+    private func updateProgress(currentTime: Double) {
+        guard let item = player.currentItem,
+              item.status == .readyToPlay,
+              item.duration.seconds.isFinite,
+              item.duration.seconds > 0
+        else { return }
+        trackDuration = item.duration.seconds
+        progress = min(max(currentTime / item.duration.seconds, 0), 1)
+    }
+
+    private func handleTrackEnd() {
+        guard let queueIndex else { return }
+        if queueIndex + 1 < queue.count {
+            self.queueIndex = queueIndex + 1
+            startCurrentTrack()
+        } else {
+            progress = 1
+        }
     }
 }

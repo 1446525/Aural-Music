@@ -1,9 +1,7 @@
-import MusicKit
 import SwiftUI
 
 struct ContentView: View {
     @State private var store = MusicStore()
-    @State private var playerState = ApplicationMusicPlayer.shared.state
     @State private var isNowPlayingPresented = false
 
     var body: some View {
@@ -28,22 +26,18 @@ struct ContentView: View {
         }
         .tint(AuralPalette.coral)
         .tabViewBottomAccessory {
-            if let song = store.currentSong {
+            if let track = store.currentTrack {
                 MiniPlayer(
-                    song: song,
-                    isPlaying: playerState.playbackStatus == .playing,
+                    track: track,
+                    isPlaying: store.isPlaying,
                     onExpand: { isNowPlayingPresented = true },
-                    onPlayPause: { Task { await store.togglePlayback() } }
+                    onPlayPause: { store.togglePlayback() }
                 )
             }
         }
         .sheet(isPresented: $isNowPlayingPresented) {
-            if let song = store.currentSong {
-                NowPlayingView(
-                    store: store,
-                    song: song,
-                    isPlaying: playerState.playbackStatus == .playing
-                )
+            if let track = store.currentTrack {
+                NowPlayingView(store: store, track: track)
             }
         }
         .alert("Aural", isPresented: Binding(

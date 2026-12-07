@@ -1,4 +1,3 @@
-import MusicKit
 import SwiftUI
 
 struct ListenView: View {
@@ -9,7 +8,7 @@ struct ListenView: View {
             VStack(alignment: .leading, spacing: 26) {
                 header
 
-                if store.isAuthorized {
+                if store.isConnected {
                     connectedContent
                 } else {
                     connectCard
@@ -23,10 +22,8 @@ struct ListenView: View {
         .scrollIndicators(.hidden)
         .toolbar(.hidden, for: .navigationBar)
         .task {
-            if store.isAuthorized && store.featuredSongs.isEmpty {
-                await store.refreshSubscription()
-                await store.loadFeaturedSongs()
-                await store.loadLibrary()
+            if !store.isConnected && store.tracks.isEmpty {
+                await store.connect()
             }
         }
     }
@@ -73,7 +70,7 @@ struct ListenView: View {
                         .font(.system(size: 29, weight: .bold, design: .rounded))
                         .tracking(-0.5)
                         .foregroundStyle(.white)
-                    Text("Bring your Apple Music library into a calmer listening space, with search, favorites, and a simple player.")
+                    Text("Stream your own MP3 collection from your private GitHub library, with search, favorites, and a simple player. No ads, no subscription.")
                         .font(.system(size: 15))
                         .foregroundStyle(AuralPalette.muted)
                         .lineSpacing(4)
@@ -83,12 +80,12 @@ struct ListenView: View {
             .frame(minHeight: 250)
             .clipShape(.rect(cornerRadius: 26))
 
-            ConnectAppleMusicButton(store: store)
+            ConnectLibraryButton(store: store)
 
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "checkmark.seal.fill")
                     .foregroundStyle(AuralPalette.coral)
-                Text("Aural has no ads. Apple Music subscription required for full-track playback.")
+                Text("Aural has no ads. Your music streams from your own private library, on your terms.")
                     .font(.system(size: 13))
                     .foregroundStyle(AuralPalette.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -103,14 +100,14 @@ struct ListenView: View {
                 Circle()
                     .fill(Color.green)
                     .frame(width: 8, height: 8)
-                Text("APPLE MUSIC CONNECTED")
+                Text("LIBRARY CONNECTED")
                     .font(.system(size: 11, weight: .bold))
                     .tracking(1.5)
                     .foregroundStyle(AuralPalette.muted)
             }
 
             HStack(spacing: 12) {
-                Image(systemName: "sparkles")
+                Image(systemName: "cloud.fill")
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(AuralPalette.coral)
                     .frame(width: 48, height: 48)
@@ -119,7 +116,7 @@ struct ListenView: View {
                     Text("Made for your ears")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text(store.canPlayCatalogContent ? "Ready when you are" : "Explore freely · subscription needed to play")
+                    Text(store.tracks.isEmpty ? "Your library is empty — add MP3s to the music folder" : "\(store.tracks.count) tracks ready to play")
                         .font(.system(size: 12))
                         .foregroundStyle(AuralPalette.muted)
                 }
@@ -128,38 +125,35 @@ struct ListenView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-            if !store.librarySongs.isEmpty {
-                sectionHeading("From your library", detail: "\(store.librarySongs.count) tracks")
+            if !store.favorites.isEmpty {
+                sectionHeading("Your favorites", detail: "\(store.favorites.count)")
                 VStack(spacing: 10) {
-                    ForEach(Array(store.librarySongs.prefix(6))) { song in
-                        SongRow(
-                            song: song,
-                            isFavorite: store.isFavorite(song),
-                            onPlay: { Task { await store.play(song, from: store.librarySongs) } },
-                            onFavorite: { store.toggleFavorite(song) }
+                    ForEach(Array(store.favorites.prefix(4))) { track in
+                        TrackRow(
+                            track: track,
+                            isFavorite: true,
+                            onPlay: { store.play(track, from: store.favorites) },
+                            onFavorite: { store.toggleFavorite(track) }
                         )
                     }
                 }
             }
 
-            sectionHeading("On the charts", detail: "Apple Music")
-            if store.featuredSongs.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView().tint(AuralPalette.coral)
-                    Text("Finding something good…")
-                        .font(.system(size: 14))
-                        .foregroundStyle(AuralPalette.muted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 34)
+            sectionHeading("From your library", detail: "\(store.tracks.count) tracks")
+            if store.tracks.isEmpty {
+                EmptyCollectionCard(
+                    icon: "music.note",
+                    title: "No tracks yet",
+                    subtitle: "Upload audio files to the music folder of the Aural-Music repo on GitHub, then connect again."
+                )
             } else {
                 VStack(spacing: 10) {
-                    ForEach(Array(store.featuredSongs.prefix(8))) { song in
-                        SongRow(
-                            song: song,
-                            isFavorite: store.isFavorite(song),
-                            onPlay: { Task { await store.play(song, from: store.featuredSongs) } },
-                            onFavorite: { store.toggleFavorite(song) }
+                    ForEach(Array(store.tracks.prefix(10))) { track in
+                        TrackRow(
+                            track: track,
+                            isFavorite: store.isFavorite(track),
+                            onPlay: { store.play(track, from: store.tracks) },
+                            onFavorite: { store.toggleFavorite(track) }
                         )
                     }
                 }

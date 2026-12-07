@@ -36,7 +36,7 @@ final class MusicStore {
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
     private static let groqKey = "GROQ_API_KEY"
-    private static let groqModel = "llama-3.1-8b-instant"
+    private static let groqModel = "openai/gpt-oss-20b"
     private static let aiTitlesKey = "aural.aiTitles"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"

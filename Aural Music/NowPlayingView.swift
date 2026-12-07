@@ -7,6 +7,7 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scrubValue: Double?
     @State private var showLyrics = false
+    @Namespace private var lyricsNamespace
 
     private var showLyricsToggle: Bool {
         showLyrics || store.isLoadingLyrics || store.lyrics != nil
@@ -142,8 +143,31 @@ struct NowPlayingView: View {
 
             Spacer(minLength: 40)
         }
-        .background(AuralPalette.background.ignoresSafeArea())
+        .background {
+            ZStack {
+                AuralPalette.background
+                ambientBackdrop
+            }
+            .ignoresSafeArea()
+        }
         .presentationDragIndicator(.visible)
+        .task(id: track.id) {
+            await store.loadArtwork(for: track)
+        }
+    }
+
+    @ViewBuilder
+    private var ambientBackdrop: some View {
+        if showLyrics, let image = store.artwork(for: track) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .blur(radius: 72, opaque: true)
+                .opacity(0.5)
+                .overlay(AuralPalette.background.opacity(0.45))
+                .transition(.opacity)
+        }
     }
 
     private var scrubber: some View {
@@ -175,64 +199,77 @@ struct NowPlayingView: View {
     }
 
     private var lyricsPanel: some View {
-        Group {
-            if store.isLoadingLyrics {
-                VStack(spacing: 12) {
-                    ProgressView().tint(AuralPalette.coral)
-                    Text("Finding lyrics…")
-                        .font(.system(size: 14))
-                        .foregroundStyle(AuralPalette.muted)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let lyrics = store.lyrics {
-                switch lyrics {
-                case .synced(let lines):
-                    singleLineLyrics(lines)
-                case .plain(let text):
-                    ScrollView {
-                        Text(text)
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineSpacing(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(22)
-                            .padding(.bottom, 24)
+        GlassEffectContainer(spacing: 22) {
+            Group {
+                if store.isLoadingLyrics {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(AuralPalette.paleBlue)
+                        Text("Finding lyrics…")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.72))
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let lyrics = store.lyrics {
+                    switch lyrics {
+                    case .synced(let lines):
+                        singleLineLyrics(lines)
+                    case .plain(let text):
+                        ScrollView {
+                            Text(text)
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineSpacing(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(24)
+                                .padding(.bottom, 24)
+                        }
+                        .scrollIndicators(.hidden)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 24))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Text("No lyrics found for this track")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "text.bubble")
-                        .font(.system(size: 24))
-                        .foregroundStyle(AuralPalette.muted)
-                    Text("No lyrics found for this track")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
+            .glassEffect(
+                .regular.tint(AuralPalette.lightBlue.opacity(0.14)),
+                in: RoundedRectangle(cornerRadius: 34, style: .continuous)
+            )
         }
-        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
-        .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .shadow(color: .black.opacity(0.25), radius: 30, y: 18)
     }
 
     private func singleLineLyrics(_ lines: [LyricLine]) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !store.isPlaying)) { context in
             let currentTime = liveTime(context.date)
             let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.05 })
-            ZStack {
-                if let activeIndex,
-                   let line = lines.dropFirst(activeIndex).first {
-                    fillLine(line, lines: lines, currentIndex: activeIndex, currentTime: currentTime)
+            VStack(spacing: 16) {
+                if let activeIndex, lines.indices.contains(activeIndex) {
+                    fillLine(lines[activeIndex], lines: lines, currentIndex: activeIndex, currentTime: currentTime)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 16)
+                        .glassEffect(
+                            .regular.tint(.white.opacity(0.10)),
+                            in: Capsule()
+                        )
+                        .glassEffectID("activeLine", in: lyricsNamespace)
                 } else if let upcoming = lines.first(where: { $0.time > currentTime }) {
                     Text(upcoming.text)
                         .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(AuralPalette.muted.opacity(0.5))
+                        .foregroundStyle(.white.opacity(0.45))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.easeInOut(duration: 0.25), value: activeIndex)
+            .animation(.easeInOut(duration: 0.3), value: activeIndex)
         }
     }
 
@@ -243,7 +280,7 @@ struct NowPlayingView: View {
         return ZStack {
             Text(line.text)
                 .font(.system(size: 22, weight: .bold, design: .rounded))
-                .foregroundStyle(AuralPalette.muted.opacity(0.4))
+                .foregroundStyle(.white.opacity(0.34))
             Text(line.text)
                 .font(.system(size: 22, weight: .bold, design: .rounded))
                 .foregroundStyle(
@@ -267,61 +304,15 @@ struct NowPlayingView: View {
                         )
                     }
                 }
+                .shadow(color: AuralPalette.lightBlue.opacity(0.45), radius: 14)
         }
         .multilineTextAlignment(.center)
-        .padding(.horizontal, 8)
     }
 
     private func liveTime(_ now: Date) -> Double {
         let anchor = store.progress * store.trackDuration
         guard store.isPlaying, store.trackDuration > 0 else { return anchor }
         return min(max(anchor + now.timeIntervalSince(store.playbackAnchorDate), 0), store.trackDuration)
-    }
-
-    @ViewBuilder
-    private func lyricLine(_ line: LyricLine, lines: [LyricLine], currentTime: Double, activeIndex: Int?) -> some View {
-        if line.id == activeIndex {
-            let nextTime = lines.dropFirst(line.id + 1).first.map { $0.time } ?? store.trackDuration
-            let span = max(nextTime - line.time, 0.5)
-            let fill = min(max((currentTime - line.time) / span, 0), 1)
-            ZStack(alignment: .leading) {
-                Text(line.text)
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
-                    .foregroundStyle(AuralPalette.muted.opacity(0.45))
-                Text(line.text)
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [AuralPalette.lightBlue, AuralPalette.paleBlue],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .mask {
-                        if fill >= 0.999 {
-                            Rectangle().foregroundStyle(.white)
-                        } else {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .white, location: max(fill - 0.05, 0)),
-                                    .init(color: .clear, location: fill)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        }
-                    }
-            }
-        } else {
-            Text(line.text)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(
-                    (activeIndex != nil && line.id < (activeIndex ?? -1))
-                        ? AuralPalette.muted.opacity(0.35)
-                        : AuralPalette.muted.opacity(0.55)
-                )
-                .lineSpacing(3)
-        }
     }
 
     private func timeString(_ seconds: Double) -> String {

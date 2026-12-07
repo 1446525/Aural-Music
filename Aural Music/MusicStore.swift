@@ -97,6 +97,17 @@ final class MusicStore {
 
     // MARK: Connecting
 
+    private enum LibraryFetchError: LocalizedError {
+        case http(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .http(let code):
+                return "GitHub couldn't list your music folder (HTTP \(code)). Check that the token has read access to the \(MusicStore.repoName) repo."
+            }
+        }
+    }
+
     func connect() async {
         guard !isConnecting else { return }
         isConnecting = true
@@ -108,29 +119,58 @@ final class MusicStore {
         }
 
         do {
-            var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repoOwner)/\(Self.repoName)/contents/\(Self.musicFolder)")!)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("Aural", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                errorMessage = "GitHub couldn't list your music folder. Check that the token has read access to the \(Self.repoName) repo."
-                return
-            }
-            let entries = try JSONDecoder().decode([GitHubContent].self, from: data)
-            tracks = entries
-                .filter { entry in
-                    guard entry.type == "file" else { return false }
-                    let extensionPart = entry.name.split(separator: ".").last.map(String.init)?.lowercased() ?? ""
-                    return Self.audioExtensions.contains(extensionPart)
-                }
-                .map { Self.parsedTrack(named: $0.name) }
-                .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            tracks = try await Self.fetchTracks(token: token)
             isConnected = true
             errorMessage = nil
+            startPolling()
         } catch {
-            errorMessage = "Couldn't reach your GitHub library. Check your connection and try again."
+            errorMessage = error.localizedDescription
         }
+    }
+
+    // Polls the repo every 5 seconds so newly uploaded MP3s show up on their own.
+    private var pollTask: Task<Void, Never>?
+
+    private func startPolling() {
+        guard pollTask == nil else { return }
+        pollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if Task.isCancelled { break }
+                await refreshLibrary()
+            }
+        }
+    }
+
+    func refreshLibrary() async {
+        guard !isConnecting else { return }
+        isConnecting = true
+        defer { isConnecting = false }
+        guard let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty else { return }
+        if let fresh = try? await Self.fetchTracks(token: token) {
+            tracks = fresh
+            isConnected = true
+        }
+    }
+
+    private static func fetchTracks(token: String) async throws -> [Track] {
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/contents/\(musicFolder)")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Aural", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        let entries = try JSONDecoder().decode([GitHubContent].self, from: data)
+        return entries
+            .filter { entry in
+                guard entry.type == "file" else { return false }
+                let extensionPart = entry.name.split(separator: ".").last.map(String.init)?.lowercased() ?? ""
+                return audioExtensions.contains(extensionPart)
+            }
+            .map { parsedTrack(named: $0.name) }
+            .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
 
     private static func parsedTrack(named fileName: String) -> Track {

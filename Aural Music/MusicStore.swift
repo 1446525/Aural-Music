@@ -155,6 +155,7 @@ final class MusicStore {
 
     private static func fetchTracks(token: String) async throws -> [Track] {
         var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/contents/\(musicFolder)")!)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Aural", forHTTPHeaderField: "User-Agent")

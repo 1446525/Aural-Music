@@ -6,6 +6,11 @@ struct NowPlayingView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var scrubValue: Double?
+    @State private var showLyrics = false
+
+    private var showLyricsToggle: Bool {
+        showLyrics || store.isLoadingLyrics || store.lyrics != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,27 +37,47 @@ struct NowPlayingView: View {
                         .foregroundStyle(.white)
                 }
                 Spacer()
-                Button {
-                    store.toggleFavorite(track)
-                } label: {
-                    Image(systemName: store.isFavorite(track) ? "heart.fill" : "heart")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(store.isFavorite(track) ? AuralPalette.coral : .white)
-                        .frame(width: 44, height: 44)
+                HStack(spacing: 4) {
+                    if showLyricsToggle {
+                        Button {
+                            withAnimation(.snappy) { showLyrics.toggle() }
+                        } label: {
+                            Image(systemName: showLyrics ? "music.note" : "text.bubble")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(showLyrics ? AuralPalette.coral : .white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(showLyrics ? "Show artwork" : "Show lyrics")
+                    }
+                    Button {
+                        store.toggleFavorite(track)
+                    } label: {
+                        Image(systemName: store.isFavorite(track) ? "heart.fill" : "heart")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(store.isFavorite(track) ? AuralPalette.coral : .white)
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.isFavorite(track) ? "Remove from favorites" : "Add to favorites")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.isFavorite(track) ? "Remove from favorites" : "Add to favorites")
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)
 
             Spacer(minLength: 26)
 
-            TrackArtwork(size: 300)
-                .clipShape(.rect(cornerRadius: 28, style: .continuous))
-                .shadow(color: .black.opacity(0.28), radius: 28, y: 18)
-                .padding(.horizontal, 34)
-                .frame(maxWidth: .infinity)
+            if showLyrics {
+                lyricsPanel
+                    .padding(.horizontal, 34)
+                    .frame(maxWidth: .infinity)
+            } else {
+                TrackArtwork(size: 300)
+                    .clipShape(.rect(cornerRadius: 28, style: .continuous))
+                    .shadow(color: .black.opacity(0.28), radius: 28, y: 18)
+                    .padding(.horizontal, 34)
+                    .frame(maxWidth: .infinity)
+            }
 
             Spacer(minLength: 30)
 
@@ -157,6 +182,74 @@ struct NowPlayingView: View {
         .font(.system(size: 11, weight: .medium).monospacedDigit())
         .foregroundStyle(AuralPalette.muted)
         .padding(.top, 6)
+    }
+
+    private var lyricsPanel: some View {
+        Group {
+            if store.isLoadingLyrics {
+                VStack(spacing: 12) {
+                    ProgressView().tint(AuralPalette.coral)
+                    Text("Finding lyrics…")
+                        .font(.system(size: 14))
+                        .foregroundStyle(AuralPalette.muted)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let lyrics = store.lyrics {
+                switch lyrics {
+                case .synced(let lines):
+                    syncedLyrics(lines)
+                case .plain(let text):
+                    ScrollView {
+                        Text(text)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineSpacing(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(22)
+                            .padding(.bottom, 24)
+                    }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 24))
+                        .foregroundStyle(AuralPalette.muted)
+                    Text("No lyrics found for this track")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
+        .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    private func syncedLyrics(_ lines: [LyricLine]) -> some View {
+        let currentTime = store.progress * store.trackDuration
+        let activeIndex = lines.lastIndex(where: { $0.time <= currentTime + 0.25 })
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(lines) { line in
+                        Text(line.text)
+                            .font(.system(size: line.id == activeIndex ? 19 : 16, weight: line.id == activeIndex ? .bold : .medium))
+                            .foregroundStyle(line.id == activeIndex ? .white : AuralPalette.muted.opacity(0.55))
+                            .lineSpacing(3)
+                            .animation(.easeInOut(duration: 0.25), value: activeIndex)
+                            .id(line.id)
+                    }
+                }
+                .padding(24)
+                .padding(.bottom, 40)
+            }
+            .onChange(of: currentTime) { _, _ in
+                guard let activeIndex else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo(activeIndex, anchor: .center)
+                }
+            }
+        }
     }
 
     private func timeString(_ seconds: Double) -> String {

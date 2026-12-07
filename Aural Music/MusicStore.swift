@@ -14,6 +14,17 @@ private struct GitHubContent: Decodable {
     let type: String
 }
 
+struct LyricLine: Identifiable, Hashable {
+    let id: Int
+    let time: Double
+    let text: String
+}
+
+enum Lyrics: Hashable {
+    case synced([LyricLine])
+    case plain(String)
+}
+
 @MainActor
 @Observable
 final class MusicStore {
@@ -178,19 +189,23 @@ final class MusicStore {
         guard let track = currentTrack else { return }
         progress = 0
         trackDuration = 0
-        var headers: [String: String] = ["User-Agent": "Aural"]
-        if let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty {
-            headers["Authorization"] = "Bearer \(token)"
-        }
-        let asset = AVURLAsset(url: streamURL(for: track), options: [Self.httpHeaderFieldsKey: headers])
+        let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
         player.play()
     }
 
-    func streamURL(for track: Track) -> URL {
-        var components = URLComponents(string: "https://raw.githubusercontent.com/\(Self.repoOwner)/\(Self.repoName)/\(Self.branch)/\(Self.musicFolder)")!
+    static func streamURL(for track: Track) -> URL {
+        var components = URLComponents(string: "https://raw.githubusercontent.com/\(repoOwner)/\(repoName)/\(branch)/\(musicFolder)")!
         components.path += "/\(track.id)"
         return components.url!
+    }
+
+    static func githubHeaders() -> [String: String] {
+        var headers = ["User-Agent": "Aural"]
+        if let token = ApiKeyManager.shared.get(key: tokenKey), !token.isEmpty {
+            headers["Authorization"] = "Bearer \(token)"
+        }
+        return headers
     }
 
     func togglePlayback() {
@@ -228,6 +243,132 @@ final class MusicStore {
         progress = min(max(fraction, 0), 1)
     }
 
+    // MARK: Lyrics
+
+    var lyrics: Lyrics?
+    var isLoadingLyrics = false
+    private var lyricsTrackID: String?
+
+    func loadLyricsIfNeeded(for track: Track, duration: Double) {
+        guard lyricsTrackID != track.id else { return }
+        lyricsTrackID = track.id
+        lyrics = nil
+        isLoadingLyrics = true
+        Task {
+            let result = await Self.lyrics(for: track, duration: duration)
+            guard lyricsTrackID == track.id else { return }
+            lyrics = result
+            isLoadingLyrics = false
+        }
+    }
+
+    private static func lyrics(for track: Track, duration: Double) async -> Lyrics? {
+        let scan = await embeddedMetadata(for: track)
+        if let embedded = scan.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
+            return .plain(embedded)
+        }
+        let title = scan.title ?? track.title
+        let artist = scan.artist ?? track.artist
+        return await lrclibLyrics(title: title, artist: artist, duration: duration)
+    }
+
+    private static func embeddedMetadata(for track: Track) async -> (title: String?, artist: String?, lyrics: String?) {
+        let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
+        guard let metadata = try? await asset.load(.metadata) else { return (nil, nil, nil) }
+        var title: String?
+        var artist: String?
+        var lyrics: String?
+        for item in metadata {
+            let value = (try? await item.load(.stringValue)).flatMap { $0 }
+            switch item.commonKey?.rawValue {
+            case AVMetadataKey.commonKeyTitle.rawValue:
+                title = title ?? value
+            case AVMetadataKey.commonKeyArtist.rawValue:
+                artist = artist ?? value
+            default:
+                let rawIdentifier = item.identifier?.rawValue
+                if rawIdentifier == "USLT" || rawIdentifier == "SYLT" {
+                    lyrics = lyrics ?? value
+                }
+            }
+        }
+        return (title, artist, lyrics)
+    }
+
+    private struct LRCLibResult: Decodable {
+        let plainLyrics: String?
+        let syncedLyrics: String?
+    }
+
+    private static func lrclibLyrics(title: String, artist: String, duration: Double) async -> Lyrics? {
+        var results: [LRCLibResult] = []
+        if artist != "Unknown artist",
+           let url = URL(string: "https://lrclib.net/api/get?track_name=\(urlEncoded(title))&artist_name=\(urlEncoded(artist))\(duration > 1 ? "&duration=\(Int(duration))" : "")") {
+            results = await fetchLRCLib(from: url)
+        }
+        if results.isEmpty {
+            let query = artist == "Unknown artist" ? title : "\(title) \(artist)"
+            if let url = URL(string: "https://lrclib.net/api/search?q=\(urlEncoded(query))&limit=5") {
+                results = await fetchLRCLib(from: url)
+            }
+        }
+        guard let best = results.first(where: { $0.syncedLyrics != nil }) ?? results.first(where: { $0.plainLyrics != nil }) else {
+            return nil
+        }
+        if let synced = best.syncedLyrics, let lines = parseSyncedLyrics(synced), !lines.isEmpty {
+            return .synced(lines)
+        }
+        if let plain = best.plainLyrics, !plain.isEmpty {
+            return .plain(plain)
+        }
+        return nil
+    }
+
+    private static func urlEncoded(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value
+    }
+
+    private static func fetchLRCLib(from url: URL) async -> [LRCLibResult] {
+        var request = URLRequest(url: url)
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return [] }
+            if let single = try? JSONDecoder().decode(LRCLibResult.self, from: data) {
+                return [single]
+            }
+            return (try? JSONDecoder().decode([LRCLibResult].self, from: data)) ?? []
+        } catch {
+            return []
+        }
+    }
+
+    private static func parseSyncedLyrics(_ lrc: String) -> [LyricLine]? {
+        var parsed: [(time: Double, text: String)] = []
+        for raw in lrc.components(separatedBy: .newlines) {
+            var text = raw.trimmingCharacters(in: .whitespaces)
+            var times: [Double] = []
+            while text.hasPrefix("[") {
+                guard let close = text.firstIndex(of: "]") else { break }
+                let tag = String(text[text.index(after: text.startIndex)..<close])
+                text = String(text[text.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+                if let time = parseLRCTimestamp(tag) { times.append(time) }
+            }
+            guard !times.isEmpty, !text.isEmpty else { continue }
+            for time in times { parsed.append((time, text)) }
+        }
+        parsed.sort { $0.time < $1.time }
+        guard !parsed.isEmpty else { return nil }
+        return parsed.enumerated().map { LyricLine(id: $0.offset, time: $0.element.time, text: $0.element.text) }
+    }
+
+    private static func parseLRCTimestamp(_ tag: String) -> Double? {
+        let parts = tag.split(separator: ":")
+        guard parts.count >= 2, let minutes = Double(parts[0]) else { return nil }
+        guard let seconds = Double(parts[1].replacingOccurrences(of: ",", with: ".")) else { return nil }
+        return minutes * 60 + seconds
+    }
+
     // MARK: Observers
 
     private func updateProgress(currentTime: Double) {
@@ -238,6 +379,9 @@ final class MusicStore {
         else { return }
         trackDuration = item.duration.seconds
         progress = min(max(currentTime / item.duration.seconds, 0), 1)
+        if let track = currentTrack {
+            loadLyricsIfNeeded(for: track, duration: item.duration.seconds)
+        }
     }
 
     private func handleTrackEnd() {

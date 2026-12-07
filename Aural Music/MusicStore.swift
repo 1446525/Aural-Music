@@ -389,16 +389,18 @@ final class MusicStore {
 
     var lyrics: Lyrics?
     var isLoadingLyrics = false
-    private var lyricsTrackID: String?
+    private var lyricsTrackKey = ""
 
     func loadLyricsIfNeeded(for track: Track, duration: Double) {
-        guard lyricsTrackID != track.id else { return }
-        lyricsTrackID = track.id
+        let display = Self.cleanedDisplayTrack(track)
+        let key = "\(track.id)|\(display.title)|\(display.artist)"
+        guard lyricsTrackKey != key else { return }
+        lyricsTrackKey = key
         lyrics = nil
         isLoadingLyrics = true
         Task {
             let result = await Self.lyrics(for: track, duration: duration)
-            guard lyricsTrackID == track.id else { return }
+            guard lyricsTrackKey == key else { return }
             lyrics = result
             isLoadingLyrics = false
         }
@@ -409,9 +411,15 @@ final class MusicStore {
         if let embedded = scan.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !embedded.isEmpty {
             return .plain(embedded)
         }
-        let title = scan.title ?? track.title
-        let artist = scan.artist ?? track.artist
+        let display = cleanedDisplayTrack(track)
+        let title = scan.title ?? display.title
+        let artist = scan.artist ?? display.artist
         return await lrclibLyrics(title: title, artist: artist, duration: duration)
+    }
+
+    private static func cleanedDisplayTrack(_ track: Track) -> Track {
+        guard let cleaned = cachedAiTitles()[track.id] else { return track }
+        return Track(id: track.id, title: cleaned.title, artist: cleaned.artist)
     }
 
     private static func embeddedMetadata(for track: Track) async -> (title: String?, artist: String?, lyrics: String?) {

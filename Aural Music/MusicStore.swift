@@ -35,7 +35,6 @@ final class MusicStore {
     private static let branch = "main"
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
-    private static let musixmatchKey = "MUSIXMATCH_API_KEY"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
@@ -315,49 +314,7 @@ final class MusicStore {
         }
         let title = scan.title ?? track.title
         let artist = scan.artist ?? track.artist
-        if let musixmatch = await musixmatchLyrics(title: title, artist: artist) {
-            return musixmatch
-        }
         return await lrclibLyrics(title: title, artist: artist, duration: duration)
-    }
-
-    private static func musixmatchLyrics(title: String, artist: String) async -> Lyrics? {
-        guard let apiKey = ApiKeyManager.shared.get(key: musixmatchKey), !apiKey.isEmpty else { return nil }
-
-        func request(_ path: String, query: [(String, String)]) async -> [String: Any]? {
-            var components = URLComponents(string: "https://api.musixmatch.com/ws/1.1/\(path)")!
-            components.queryItems = ([("format", "json"), ("apikey", apiKey)] + query)
-                .map { URLQueryItem(name: $0.0, value: $0.1) }
-            guard let url = components.url else { return nil }
-            var request = URLRequest(url: url)
-            request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { return nil }
-            return (json["message"] as? [String: Any])?["body"] as? [String: Any]
-        }
-
-        // Synced lyrics first: match the track, then fetch its subtitle.
-        if let body = await request("matcher.track.get", query: [("q_track", title), ("q_artist", artist)]),
-           let track = body["track"] as? [String: Any],
-           let trackID = track["track_id"] as? Int,
-           let subtitleBody = await request("track.subtitle.get", query: [("track_id", String(trackID))]),
-           let subtitle = subtitleBody["subtitle"] as? [String: Any],
-           let lrc = subtitle["subtitle_body"] as? String,
-           let lines = parseSyncedLyrics(lrc), !lines.isEmpty {
-            return .synced(lines)
-        }
-
-        // Plain lyrics.
-        if let body = await request("matcher.lyrics.get", query: [("q_track", title), ("q_artist", artist)]),
-           let lyrics = body["lyrics"] as? [String: Any],
-           let text = lyrics["lyrics_body"] as? String,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .plain(text)
-        }
-
-        return nil
     }
 
     private static func embeddedMetadata(for track: Track) async -> (title: String?, artist: String?, lyrics: String?) {

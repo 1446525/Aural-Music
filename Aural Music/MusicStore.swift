@@ -132,14 +132,14 @@ final class MusicStore {
         }
     }
 
-    // Polls the repo every 5 seconds so newly uploaded MP3s show up on their own.
+    // Polls the repo every minute so newly uploaded MP3s show up on their own.
     private var pollTask: Task<Void, Never>?
 
     private func startPolling() {
         guard pollTask == nil else { return }
         pollTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
                 if Task.isCancelled { break }
                 await refreshLibrary()
             }

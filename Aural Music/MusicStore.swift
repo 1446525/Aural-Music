@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import MediaPlayer
 import Observation
 
 struct Track: Codable, Identifiable, Hashable {
@@ -189,9 +190,12 @@ final class MusicStore {
         guard let track = currentTrack else { return }
         progress = 0
         trackDuration = 0
+        setUpAudioSession()
+        setUpRemoteCommands()
         let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
         player.play()
+        updateNowPlayingInfo()
     }
 
     static func streamURL(for track: Track) -> URL {
@@ -216,6 +220,7 @@ final class MusicStore {
         } else if let first = queue.first ?? tracks.first {
             play(first, from: queue.isEmpty ? tracks : queue)
         }
+        updateNowPlayingInfo()
     }
 
     func skipToNext() {
@@ -379,6 +384,7 @@ final class MusicStore {
         else { return }
         trackDuration = item.duration.seconds
         progress = min(max(currentTime / item.duration.seconds, 0), 1)
+        updateNowPlayingInfo()
         if let track = currentTrack {
             loadLyricsIfNeeded(for: track, duration: item.duration.seconds)
         }
@@ -391,6 +397,95 @@ final class MusicStore {
             startCurrentTrack()
         } else {
             progress = 1
+            updateNowPlayingInfo()
         }
+    }
+
+    // MARK: Background playback and lock screen controls
+
+    private var remoteCommandsSetUp = false
+    @ObservationIgnored private var cachedArtwork: UIImage?
+
+    private func setUpAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            // Playback continues without background audio if the session fails.
+        }
+    }
+
+    private func setUpRemoteCommands() {
+        guard !remoteCommandsSetUp else { return }
+        remoteCommandsSetUp = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.togglePlayback() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.togglePlayback() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.skipToNext() }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            guard let self else { return .commandFailed }
+            Task { @MainActor in self.skipToPrevious() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self,
+                  let positionEvent = event as? MPChangePlaybackPositionCommandEvent
+            else { return .commandFailed }
+            Task { @MainActor in
+                let fraction = self.trackDuration > 0 ? positionEvent.positionTime / self.trackDuration : 0
+                self.seek(to: fraction)
+            }
+            return .success
+        }
+    }
+
+    func updateNowPlayingInfo() {
+        var info: [String: Any] = [:]
+        if let track = currentTrack {
+            info[MPMediaItemPropertyTitle] = track.title
+            info[MPMediaItemPropertyArtist] = track.artist
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: placeholderArtwork().size) { _ in
+                self.placeholderArtwork()
+            }
+        }
+        if trackDuration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = trackDuration
+        }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = progress * trackDuration
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func placeholderArtwork() -> UIImage {
+        if let cachedArtwork { return cachedArtwork }
+        let size = CGSize(width: 600, height: 600)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor(AuralPalette.background).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            let configuration = UIImage.SymbolConfiguration(pointSize: 210, weight: .medium)
+            if let symbol = UIImage(systemName: "waveform", withConfiguration: configuration)?
+                .withTintColor(UIColor(AuralPalette.coral), renderingMode: .alwaysOriginal) {
+                let symbolSize = symbol.size
+                symbol.draw(at: CGPoint(
+                    x: (size.width - symbolSize.width) / 2,
+                    y: (size.height - symbolSize.height) / 2
+                ))
+            }
+        }
+        cachedArtwork = image
+        return image
     }
 }

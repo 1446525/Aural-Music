@@ -35,6 +35,9 @@ final class MusicStore {
     private static let branch = "main"
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
+    private static let groqKey = "GROQ_API_KEY"
+    private static let groqModel = "llama-3.1-8b-instant"
+    private static let aiTitlesKey = "aural.aiTitles"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
@@ -119,7 +122,8 @@ final class MusicStore {
         }
 
         do {
-            tracks = try await Self.fetchTracks(token: token)
+            let fetched = try await Self.fetchTracks(token: token)
+            tracks = await Self.cleanedTracks(fetched)
             isConnected = true
             errorMessage = nil
             startPolling()
@@ -148,7 +152,7 @@ final class MusicStore {
         defer { isConnecting = false }
         guard let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty else { return }
         if let fresh = try? await Self.fetchTracks(token: token) {
-            tracks = fresh
+            tracks = await Self.cleanedTracks(fresh)
             isConnected = true
         }
     }
@@ -185,6 +189,98 @@ final class MusicStore {
             )
         }
         return Track(id: fileName, title: withoutExtension.trimmingCharacters(in: .whitespaces), artist: "Unknown artist")
+    }
+
+    // MARK: AI title cleanup (Groq)
+
+    private struct CachedTitle: Codable {
+        let artist: String
+        let title: String
+    }
+
+    private struct GroqChatResponse: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable { let content: String }
+            let message: Message
+        }
+        let choices: [Choice]
+    }
+
+    private struct GroqCleanup: Decodable {
+        struct Entry: Decodable { let file: String; let artist: String; let title: String }
+        let results: [Entry]
+    }
+
+    private static func needsAiCleanup(_ track: Track) -> Bool {
+        if track.artist == "Unknown artist" { return true }
+        return track.id.contains("_")
+            || track.title.rangeOfCharacter(from: CharacterSet(charactersIn: "[]()")) != nil
+    }
+
+    private static func cachedAiTitles() -> [String: CachedTitle] {
+        guard let data = UserDefaults.standard.data(forKey: aiTitlesKey),
+              let cached = try? JSONDecoder().decode([String: CachedTitle].self, from: data)
+        else { return [:] }
+        return cached
+    }
+
+    private static func cleanedTracks(_ tracks: [Track]) async -> [Track] {
+        var cache = cachedAiTitles()
+        let pending = Array(tracks.filter { needsAiCleanup($0) && cache[$0.id] == nil }.prefix(20))
+        if !pending.isEmpty,
+           let apiKey = ApiKeyManager.shared.get(key: groqKey), !apiKey.isEmpty,
+           let results = await groqClean(pending, apiKey: apiKey) {
+            for (file, cleaned) in results { cache[file] = cleaned }
+            if let data = try? JSONEncoder().encode(cache) {
+                UserDefaults.standard.set(data, forKey: aiTitlesKey)
+            }
+        }
+        return tracks.map { track in
+            guard let cleaned = cache[track.id] else { return track }
+            return Track(id: track.id, title: cleaned.title, artist: cleaned.artist)
+        }
+    }
+
+    private static func groqClean(_ tracks: [Track], apiKey: String) async -> [String: CachedTitle]? {
+        var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let fileNames = tracks.map { $0.id }.joined(separator: "\n")
+        let prompt = """
+        These are music file names. For each one, work out the real artist and song title. Ignore website names, "mp3", quality tags like 320kbps, and bracketed extras like (Official Video). Reply with JSON only, one entry per input, keeping "file" exactly as given:
+        {"results":[{"file":"<original file name>","artist":"<artist>","title":"<song title>"}]}
+
+        \(fileNames)
+        """
+        let payload: [String: Any] = [
+            "model": groqModel,
+            "temperature": 0,
+            "response_format": ["type": "json_object"],
+            "messages": [["role": "user", "content": prompt]]
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        request.httpBody = body
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            let chat = try JSONDecoder().decode(GroqChatResponse.self, from: data)
+            guard let content = chat.choices.first?.message.content,
+                  let contentData = content.data(using: .utf8),
+                  let cleanup = try? JSONDecoder().decode(GroqCleanup.self, from: contentData)
+            else { return nil }
+            var results: [String: CachedTitle] = [:]
+            for entry in cleanup.results {
+                let artist = entry.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !artist.isEmpty, !title.isEmpty else { continue }
+                results[entry.file] = CachedTitle(artist: artist, title: title)
+            }
+            return results.isEmpty ? nil : results
+        } catch {
+            return nil
+        }
     }
 
     // MARK: Search

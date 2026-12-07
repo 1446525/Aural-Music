@@ -42,6 +42,18 @@ class ApiKeyManager {
         }
         return "Aural-Music"
     }
+
+    // Names the encryption may have been keyed on: the bundle id's last
+    // component ("Aural-Music") and the project folder name ("Aural Music").
+    private var projectNameCandidates: [String] {
+        var names: [String] = []
+        if let bundleId = Bundle.main.bundleIdentifier {
+            names.append(bundleId.components(separatedBy: ".").last ?? "")
+        }
+        names.append(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "")
+        names.append("Aural Music")
+        return names.filter { !$0.isEmpty }
+    }
     
     // MARK: - Public Methods
     
@@ -138,11 +150,19 @@ class ApiKeyManager {
                 continue
             }
             
-            print("ApiKeyManager: Encrypted string length: \(encryptedString.count)")
-            print("ApiKeyManager: Decrypting key '\(key)'...")
-            
-            guard let decryptedValue = decryptValue(encryptedString, projectName: projectName) else {
-                print("ApiKeyManager: Failed to decrypt key '\(key)'")
+            print("ApiKeyManager: Decrypted string length: \(encryptedString.count)")
+
+            var decryptedValue: String?
+            for candidate in projectNameCandidates {
+                print("ApiKeyManager: Trying to decrypt key '\(key)' with project name '\(candidate)'...")
+                if let value = decryptValue(encryptedString, projectName: candidate) {
+                    decryptedValue = value
+                    break
+                }
+            }
+
+            guard let decryptedValue else {
+                print("ApiKeyManager: Failed to decrypt key '\(key)' with any known project name")
                 continue
             }
             

@@ -35,13 +35,13 @@ struct PlaylistDetailView: View {
                                 .font(.system(size: 14))
                                 .foregroundStyle(AuralPalette.muted)
                                 .padding(.vertical, 14)
-                                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+                                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                         } else {
                             ForEach(songs) { track in
                                 row(track, in: playlist)
-                                    .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
+                                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                             }
@@ -59,7 +59,7 @@ struct PlaylistDetailView: View {
 
                     Section {
                         addSongsButton
-                            .listRowInsets(EdgeInsets(top: 8, leading: 22, bottom: 22, trailing: 22))
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 20, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                     }
@@ -101,7 +101,7 @@ struct PlaylistDetailView: View {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Back")
@@ -140,49 +140,45 @@ struct PlaylistDetailView: View {
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Playlist options")
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 6)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
 
-            PlaylistArtworkView(store: store, tracks: songs, size: 180, cornerRadius: 20)
-                .shadow(color: .black.opacity(0.3), radius: 24, y: 14)
-                .padding(.top, 16)
+            PlaylistArtworkView(store: store, tracks: songs, size: 176, cornerRadius: 10)
+                .shadow(color: .black.opacity(0.4), radius: 24, y: 14)
+                .padding(.top, 14)
 
-            VStack(spacing: 6) {
-                Text("PLAYLIST")
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(1.6)
-                    .foregroundStyle(AuralPalette.muted)
+            VStack(spacing: 5) {
                 Text(playlist.name)
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .tracking(-0.6)
+                    .font(.system(size: 24, weight: .bold))
+                    .tracking(-0.4)
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                 Text(songs.count == 1 ? "1 song" : "\(songs.count) songs")
-                    .font(.system(size: 14))
+                    .font(.system(size: 13))
                     .foregroundStyle(AuralPalette.muted)
             }
-            .padding(.top, 18)
-            .padding(.horizontal, 22)
+            .padding(.top, 16)
+            .padding(.horizontal, 16)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     store.play(playlist)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 13, weight: .bold))
                         Text("Play")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundStyle(AuralPalette.background)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 56)
-                    .background(AuralPalette.coral, in: Capsule())
+                    .frame(height: 44)
+                    .background(.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Play playlist")
@@ -190,87 +186,49 @@ struct PlaylistDetailView: View {
                 Button {
                     store.play(playlist, shuffled: true)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Image(systemName: "shuffle")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 13, weight: .bold))
                         Text("Shuffle")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 56)
-                    .glassEffect(.regular.tint(.white.opacity(0.06)).interactive(), in: Capsule())
+                    .frame(height: 44)
+                    .background(AuralPalette.surface, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Shuffle playlist")
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 20)
-            .padding(.bottom, 8)
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 6)
         }
     }
 
     private func row(_ track: Track, in playlist: Playlist) -> some View {
-        HStack(spacing: 12) {
-            Button {
-                store.play(track, from: songs)
-            } label: {
-                HStack(spacing: 12) {
-                    TrackArtworkImage(track: track, store: store, size: 48)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(track.artist)
-                            .font(.system(size: 13))
-                            .foregroundStyle(AuralPalette.muted)
-                            .lineLimit(1)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Play \(track.title) by \(track.artist)")
-
-            Spacer(minLength: 4)
-
-            Menu {
-                Button(role: .destructive) {
-                    store.removeTrack(track, fromPlaylist: playlist.id)
-                } label: {
-                    Label("Remove from playlist", systemImage: "minus.circle")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 34, height: 34)
-                    .glassEffect(.regular.interactive(), in: Circle())
-            }
-            .accessibilityLabel("Options for \(track.title)")
+        SongRow(store: store, track: track, playlistID: playlist.id) {
+            store.play(track, from: songs)
         }
-        .padding(.vertical, 7)
     }
 
     private var addSongsButton: some View {
         Button {
             isShowingAddSongs = true
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    .glassEffect(.regular.tint(.white.opacity(0.08)).interactive(), in: Circle())
-                Text("Add songs")
                     .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(AuralPalette.elevated, in: Circle())
+                Text("Add songs")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white)
                 Spacer()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct LibraryView: View {
     let store: MusicStore
-    @State private var selection = LibrarySection.favorites
+    @State private var selection = LibrarySection.playlists
     @State private var isCreatingPlaylist = false
     @State private var renamingPlaylistID: Playlist.ID?
     @State private var deletingPlaylistID: Playlist.ID?
@@ -10,46 +10,66 @@ struct LibraryView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("Your collection.")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .tracking(-0.6)
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    Text("Library")
+                        .font(.system(size: 28, weight: .bold))
+                        .tracking(-0.4)
                         .foregroundStyle(.white)
-                    Text("Keep the songs you want close.")
-                        .font(.system(size: 15))
-                        .foregroundStyle(AuralPalette.muted)
+                    Spacer()
+                    if store.isConnected {
+                        Button {
+                            draftName = ""
+                            isCreatingPlaylist = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Create a playlist")
+                    }
                 }
+                .padding(.top, 6)
 
                 if !store.isConnected {
                     VStack(alignment: .leading, spacing: 16) {
-                        Text("Connect to your GitHub library to save favorites here.")
-                            .font(.system(size: 15))
+                        Text("Connect to your GitHub library to save songs and playlists here.")
+                            .font(.system(size: 14))
                             .foregroundStyle(AuralPalette.muted)
+                            .lineSpacing(4)
                         ConnectLibraryButton(store: store)
                     }
                     .padding(20)
-                    .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 } else {
-                    Picker("Library", selection: $selection) {
-                        ForEach(LibrarySection.allCases) { section in
-                            Text(section.title).tag(section)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(LibrarySection.allCases) { section in
+                                FilterChip(title: section.title, isSelected: selection == section) {
+                                    withAnimation(.snappy) { selection = section }
+                                }
+                            }
                         }
+                        .padding(.horizontal, 16)
                     }
-                    .pickerStyle(.segmented)
+                    .scrollIndicators(.hidden)
+                    .padding(.horizontal, -16)
 
-                    if selection == .favorites {
-                        favoritesContent
-                    } else if selection == .playlists {
+                    switch selection {
+                    case .playlists:
                         playlistsContent
-                    } else {
+                    case .songs:
                         allTracksContent
+                    case .favorites:
+                        favoritesContent
                     }
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 22)
-            .padding(.bottom, 34)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 32)
         }
         .background(AuralPalette.background.ignoresSafeArea())
         .scrollIndicators(.hidden)
@@ -102,37 +122,14 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var playlistsContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Button {
-                draftName = ""
-                isCreatingPlaylist = true
-            } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .glassEffect(.regular.tint(.white.opacity(0.08)).interactive(), in: Circle())
-                    Text("New playlist")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Create a playlist")
-
-            if store.playlists.isEmpty {
-                EmptyCollectionCard(
-                    icon: "music.note.list",
-                    title: "Make your first playlist",
-                    subtitle: "Group songs from your library into a playlist for any mood."
-                )
-            } else {
+        if store.playlists.isEmpty {
+            EmptyCollectionCard(
+                icon: "music.note.list",
+                title: "Make your first playlist",
+                subtitle: "Tap + above to group songs from your library into a playlist for any mood."
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(store.playlists) { playlist in
                     playlistRow(playlist)
                 }
@@ -142,15 +139,15 @@ struct LibraryView: View {
 
     private func playlistRow(_ playlist: Playlist) -> some View {
         let songs = store.songs(in: playlist)
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             NavigationLink {
                 PlaylistDetailView(store: store, playlistID: playlist.id)
             } label: {
                 HStack(spacing: 12) {
-                    PlaylistArtworkView(store: store, tracks: songs, size: 54)
-                    VStack(alignment: .leading, spacing: 4) {
+                    PlaylistArtworkView(store: store, tracks: songs, size: 56, cornerRadius: 6)
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(playlist.name)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Text(songs.count == 1 ? "1 song" : "\(songs.count) songs")
@@ -164,7 +161,7 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(playlist.name), \(songs.count) songs")
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
 
             Menu {
                 Button {
@@ -180,14 +177,14 @@ struct LibraryView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(AuralPalette.muted)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Options for \(playlist.name)")
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -195,19 +192,15 @@ struct LibraryView: View {
         if store.favorites.isEmpty {
             EmptyCollectionCard(
                 icon: "heart",
-                title: "Your favorites live here",
-                subtitle: "Tap the heart beside any song to keep it close."
+                title: "No favorites yet",
+                subtitle: "Tap the ⋯ menu beside any song and choose Add to favorites."
             )
         } else {
-            VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(store.favorites) { track in
-                    TrackRow(
-                        store: store,
-                        track: track,
-                        isFavorite: true,
-                        onPlay: { store.play(track, from: store.favorites) },
-                        onFavorite: { store.toggleFavorite(track) }
-                    )
+                    SongRow(store: store, track: track) {
+                        store.play(track, from: store.favorites)
+                    }
                 }
             }
         }
@@ -222,15 +215,11 @@ struct LibraryView: View {
                 subtitle: "Upload audio files to the music folder of the Aural-Music repo on GitHub, then connect again."
             )
         } else {
-            VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(store.tracks) { track in
-                    TrackRow(
-                        store: store,
-                        track: track,
-                        isFavorite: store.isFavorite(track),
-                        onPlay: { store.play(track, from: store.tracks) },
-                        onFavorite: { store.toggleFavorite(track) }
-                    )
+                    SongRow(store: store, track: track) {
+                        store.play(track, from: store.tracks)
+                    }
                 }
             }
         }
@@ -238,16 +227,16 @@ struct LibraryView: View {
 }
 
 private enum LibrarySection: String, CaseIterable, Identifiable {
-    case favorites
     case playlists
-    case allTracks
+    case songs
+    case favorites
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .favorites: "Favorites"
         case .playlists: "Playlists"
-        case .allTracks: "All Tracks"
+        case .songs: "Songs"
+        case .favorites: "Favorites"
         }
     }
 }

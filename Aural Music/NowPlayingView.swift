@@ -7,6 +7,7 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scrubValue: Double?
     @State private var showLyrics = false
+    @State private var isShowingQueue = false
     @Namespace private var lyricsNamespace
 
     private var showLyricsToggle: Bool {
@@ -23,162 +24,53 @@ struct NowPlayingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .background(AuralPalette.surface, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close player")
-                Spacer()
-                VStack(spacing: 3) {
-                    Text("NOW PLAYING")
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(1.7)
-                        .foregroundStyle(AuralPalette.muted)
-                    Text("From your collection")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white)
-                }
-                Spacer()
-                HStack(spacing: 4) {
-                    if showLyricsToggle {
-                        Button {
-                            withAnimation(.snappy) { showLyrics.toggle() }
-                        } label: {
-                            Image(systemName: showLyrics ? "music.note" : "text.bubble")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(showLyrics ? AuralPalette.coral : .white)
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(showLyrics ? "Show artwork" : "Show lyrics")
+            topBar
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    if showLyrics {
+                        lyricsPanel
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                    } else {
+                        TrackArtworkImage(track: track, store: store, size: 260, cornerRadius: 10)
+                            .shadow(color: .black.opacity(0.4), radius: 30, y: 16)
+                            .padding(.horizontal, 56)
+                            .padding(.top, 12)
                     }
-                    Button {
-                        store.toggleFavorite(track)
-                    } label: {
-                        Image(systemName: store.isFavorite(track) ? "heart.fill" : "heart")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(store.isFavorite(track) ? AuralPalette.coral : .white)
-                            .frame(width: 44, height: 44)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(track.title)
+                            .font(.system(size: 22, weight: .bold))
+                            .tracking(-0.3)
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(track.artist)
+                            .font(.system(size: 15))
+                            .foregroundStyle(AuralPalette.muted)
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(store.isFavorite(track) ? "Remove from favorites" : "Add to favorites")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 26)
+
+                    scrubber
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
+                    timeLabels
+                        .padding(.horizontal, 20)
+
+                    transportControls
+                        .padding(.top, 10)
+
+                    secondaryControls
+                        .padding(.horizontal, 24)
+                        .padding(.top, 6)
                 }
+                .padding(.bottom, 18)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-
-            Spacer(minLength: 26)
-
-            if showLyrics {
-                lyricsPanel
-                    .padding(.horizontal, 34)
-                    .frame(maxWidth: .infinity)
-            } else {
-                TrackArtworkImage(track: track, store: store, size: 300, cornerRadius: 28)
-                    .shadow(color: .black.opacity(0.28), radius: 28, y: 18)
-                    .padding(.horizontal, 34)
-                    .frame(maxWidth: .infinity)
-            }
-
-            Spacer(minLength: 30)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(track.title)
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .tracking(-0.4)
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(track.artist)
-                    .font(.system(size: 16))
-                    .foregroundStyle(AuralPalette.muted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 28)
-
-            Spacer(minLength: 24)
-
-            scrubber
-                .padding(.horizontal, 28)
-            timeLabels
-                .padding(.horizontal, 28)
-
-            Spacer(minLength: 20)
-
-            HStack(spacing: 30) {
-                Button {
-                    store.skipToPrevious()
-                } label: {
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(AuralPalette.muted)
-                        .frame(width: 48, height: 48)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Previous track")
-                .rotationEffect(.degrees(180))
-
-                Button {
-                    store.togglePlayback()
-                } label: {
-                    Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 25, weight: .bold))
-                        .foregroundStyle(AuralPalette.background)
-                        .frame(width: 70, height: 70)
-                        .background(.white, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.isPlaying ? "Pause" : "Play")
-
-                Button {
-                    store.skipToNext()
-                } label: {
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(AuralPalette.muted)
-                        .frame(width: 48, height: 48)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Next track")
-            }
-
-            HStack(spacing: 60) {
-                Button {
-                    withAnimation(.snappy) { store.toggleShuffle() }
-                } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(store.isShuffled ? AuralPalette.coral : AuralPalette.muted)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.isShuffled ? "Turn shuffle off" : "Turn shuffle on")
-                .accessibilityAddTraits(store.isShuffled ? .isSelected : [])
-
-                Button {
-                    withAnimation(.snappy) { store.cycleRepeatMode() }
-                } label: {
-                    Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(store.repeatMode == .off ? AuralPalette.muted : AuralPalette.coral)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(repeatAccessibilityLabel)
-                .accessibilityAddTraits(store.repeatMode == .off ? [] : .isSelected)
-            }
-            .padding(.top, 14)
-
-            Spacer(minLength: 20)
+            .scrollIndicators(.hidden)
         }
         .background {
             ZStack {
@@ -191,18 +83,231 @@ struct NowPlayingView: View {
         .task(id: track.id) {
             await store.loadArtwork(for: track)
         }
+        .sheet(isPresented: $isShowingQueue) {
+            QueueView(store: store)
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 6) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close player")
+
+            Spacer()
+
+            Text("NOW PLAYING")
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.6)
+                .foregroundStyle(AuralPalette.muted)
+
+            Spacer()
+
+            HStack(spacing: 0) {
+                if showLyricsToggle {
+                    Button {
+                        withAnimation(.snappy) { showLyrics.toggle() }
+                    } label: {
+                        Image(systemName: showLyrics ? "music.note" : "text.bubble")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(showLyrics ? AuralPalette.coral : .white)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showLyrics ? "Show artwork" : "Show lyrics")
+                }
+
+                Menu {
+                    Button {
+                        store.playNext(track)
+                    } label: {
+                        Label("Play next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Button {
+                        store.addToQueue(track)
+                    } label: {
+                        Label("Add to queue", systemImage: "text.badge.plus")
+                    }
+                    Menu {
+                        if store.playlists.isEmpty {
+                            Text("No playlists yet")
+                        } else {
+                            ForEach(store.playlists) { playlist in
+                                Button(playlist.name) {
+                                    store.add(track, toPlaylist: playlist.id)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Add to playlist", systemImage: "music.note.list")
+                    }
+                    Button {
+                        store.toggleFavorite(track)
+                    } label: {
+                        Label(
+                            store.isFavorite(track) ? "Remove from favorites" : "Add to favorites",
+                            systemImage: store.isFavorite(track) ? "heart.fill" : "heart"
+                        )
+                    }
+                    Divider()
+                    Button {
+                        isShowingQueue = true
+                    } label: {
+                        Label("Queue", systemImage: "list.bullet")
+                    }
+                    Menu {
+                        Button("15 minutes") { store.startSleepTimer(minutes: 15) }
+                        Button("30 minutes") { store.startSleepTimer(minutes: 30) }
+                        Button("45 minutes") { store.startSleepTimer(minutes: 45) }
+                        Button("60 minutes") { store.startSleepTimer(minutes: 60) }
+                        if store.sleepTimerEnd != nil {
+                            Divider()
+                            Button("Cancel sleep timer", role: .destructive) {
+                                store.cancelSleepTimer()
+                            }
+                        }
+                    } label: {
+                        Label("Sleep timer", systemImage: "moon.zzz")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Track options")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 4)
+    }
+
+    private var transportControls: some View {
+        HStack(spacing: 26) {
+            Button {
+                store.skipToPrevious()
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Previous track")
+
+            Button {
+                store.togglePlayback()
+            } label: {
+                Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(AuralPalette.background)
+                    .frame(width: 72, height: 72)
+                    .background(.white, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.isPlaying ? "Pause" : "Play")
+
+            Button {
+                store.skipToNext()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Next track")
+        }
+    }
+
+    private var secondaryControls: some View {
+        HStack {
+            Button {
+                withAnimation(.snappy) { store.toggleShuffle() }
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(store.isShuffled ? AuralPalette.coral : AuralPalette.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.isShuffled ? "Turn shuffle off" : "Turn shuffle on")
+            .accessibilityAddTraits(store.isShuffled ? .isSelected : [])
+
+            Spacer()
+
+            Button {
+                store.toggleFavorite(track)
+            } label: {
+                Image(systemName: store.isFavorite(track) ? "heart.fill" : "heart")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(store.isFavorite(track) ? AuralPalette.coral : AuralPalette.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.isFavorite(track) ? "Remove from favorites" : "Add to favorites")
+
+            Spacer()
+
+            Button {
+                isShowingQueue = true
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(AuralPalette.muted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show queue")
+
+            Spacer()
+
+            Button {
+                withAnimation(.snappy) { store.cycleRepeatMode() }
+            } label: {
+                Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(store.repeatMode == .off ? AuralPalette.muted : AuralPalette.coral)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(repeatAccessibilityLabel)
+            .accessibilityAddTraits(store.repeatMode == .off ? [] : .isSelected)
+        }
     }
 
     @ViewBuilder
     private var ambientBackdrop: some View {
-        if showLyrics, let image = store.artwork(for: track) {
+        if let image = store.artwork(for: track) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .blur(radius: 72, opaque: true)
-                .opacity(0.5)
-                .overlay(AuralPalette.background.opacity(0.45))
+                .blur(radius: 60, opaque: true)
+                .opacity(showLyrics ? 0.5 : 0.28)
+                .overlay(
+                    LinearGradient(
+                        colors: [AuralPalette.background.opacity(0.55), AuralPalette.background],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
                 .transition(.opacity)
         }
     }
@@ -225,9 +330,19 @@ struct NowPlayingView: View {
     }
 
     private var timeLabels: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(timeString((scrubValue ?? store.progress) * store.trackDuration))
             Spacer()
+            if let end = store.sleepTimerEnd {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = max(end.timeIntervalSince(context.date), 0)
+                    Label(timeString(remaining), systemImage: "moon.zzz.fill")
+                        .labelStyle(.titleAndIcon)
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(AuralPalette.coral)
+                }
+                Spacer()
+            }
             Text(timeString(store.trackDuration))
         }
         .font(.system(size: 11, weight: .medium).monospacedDigit())

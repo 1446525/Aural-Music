@@ -6,7 +6,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView {
-            Tab("Listen", systemImage: "waveform") {
+            Tab("Home", systemImage: "house.fill") {
                 NavigationStack {
                     ListenView(store: store)
                 }
@@ -18,13 +18,13 @@ struct ContentView: View {
                 }
             }
 
-            Tab("Library", systemImage: "square.stack") {
+            Tab("Library", systemImage: "music.note.list") {
                 NavigationStack {
                     LibraryView(store: store)
                 }
             }
         }
-        .tint(AuralPalette.coral)
+        .tint(.white)
         .tabViewBottomAccessory {
             if let track = store.currentTrack {
                 MiniPlayer(
@@ -32,7 +32,8 @@ struct ContentView: View {
                     track: track,
                     isPlaying: store.isPlaying,
                     onExpand: { isNowPlayingPresented = true },
-                    onPlayPause: { store.togglePlayback() }
+                    onPlayPause: { store.togglePlayback() },
+                    onNext: { store.skipToNext() }
                 )
             }
         }

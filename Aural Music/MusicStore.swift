@@ -486,6 +486,57 @@ final class MusicStore {
         }
     }
 
+    func playNext(_ track: Track) {
+        guard !queue.isEmpty, let queueIndex else {
+            play(track, from: tracks.contains(where: { $0.id == track.id }) ? tracks : [track])
+            return
+        }
+        queue.removeAll { $0.id == track.id }
+        let index = min(queueIndex + 1, queue.count)
+        queue.insert(track, at: index)
+        if self.queueIndex ?? 0 >= index {
+            self.queueIndex = (self.queueIndex ?? 0) + 1
+        }
+        shuffleBaseQueue = nil
+    }
+
+    func addToQueue(_ track: Track) {
+        guard !queue.isEmpty else {
+            play(track, from: tracks.contains(where: { $0.id == track.id }) ? tracks : [track])
+            return
+        }
+        queue.append(track)
+        shuffleBaseQueue = nil
+    }
+
+    func removeFromQueue(at offsets: IndexSet) {
+        let current = queueIndex.flatMap { queue.indices.contains($0) ? queue[$0] : nil }
+        let removing = offsets.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
+        guard !removing.contains(where: { $0.id == current?.id }) else { return }
+        for index in offsets.sorted(by: >) where queue.indices.contains(index) {
+            queue.remove(at: index)
+        }
+        queueIndex = current.flatMap { currentTrack in
+            queue.firstIndex { $0.id == currentTrack.id }
+        }
+        if queue.isEmpty {
+            queueIndex = nil
+            player.pause()
+        }
+        shuffleBaseQueue = nil
+    }
+
+    func jumpToQueueItem(_ track: Track) {
+        guard let index = queue.firstIndex(where: { $0.id == track.id }) else { return }
+        queueIndex = index
+        startCurrentTrack()
+    }
+
+    var upNext: [Track] {
+        guard let queueIndex, queueIndex + 1 < queue.count else { return [] }
+        return Array(queue[(queueIndex + 1)...])
+    }
+
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         recordListen(track)
@@ -557,6 +608,33 @@ final class MusicStore {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
         progress = min(max(fraction, 0), 1)
         playbackAnchorDate = Date()
+    }
+
+    // MARK: Sleep timer
+
+    var sleepTimerEnd: Date?
+    private var sleepTask: Task<Void, Never>?
+
+    func startSleepTimer(minutes: Int) {
+        cancelSleepTimer()
+        let seconds = TimeInterval(minutes * 60)
+        sleepTimerEnd = Date().addingTimeInterval(seconds)
+        sleepTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.player.pause()
+                self.sleepTimerEnd = nil
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    func cancelSleepTimer() {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepTimerEnd = nil
     }
 
     // MARK: Lyrics

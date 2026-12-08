@@ -16,6 +16,10 @@ struct ListenView: View {
                             subtitle: "Upload MP3s to the music folder of the Aural-Music repo on GitHub and they'll appear here."
                         )
                     } else {
+                        if !store.recentTracks.isEmpty {
+                            recentSection
+                        }
+
                         VStack(spacing: 10) {
                             ForEach(store.tracks) { track in
                                 TrackRow(
@@ -42,6 +46,39 @@ struct ListenView: View {
         .task {
             if !store.isConnected && store.tracks.isEmpty {
                 await store.connect()
+            }
+        }
+    }
+
+    private var recentSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Recently played")
+                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                    .tracking(-0.3)
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    withAnimation(.snappy) { store.clearRecents() }
+                } label: {
+                    Text("Clear")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AuralPalette.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear recently played")
+            }
+
+            VStack(spacing: 10) {
+                ForEach(store.recentTracks) { track in
+                    TrackRow(
+                        store: store,
+                        track: track,
+                        isFavorite: store.isFavorite(track),
+                        onPlay: { store.play(track, from: store.recentTracks) },
+                        onFavorite: { store.toggleFavorite(track) }
+                    )
+                }
             }
         }
     }

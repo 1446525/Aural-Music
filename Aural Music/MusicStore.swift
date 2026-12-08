@@ -49,12 +49,14 @@ final class MusicStore {
 
     private static let favoritesKey = "aural.favorites"
     private static let playlistsKey = "aural.playlists"
+    private static let recentsKey = "aural.recents"
 
     let player = AVPlayer()
 
     var tracks: [Track] = []
     var favorites: [Track] = []
     var playlists: [Playlist] = []
+    var recentTracks: [Track] = []
     var queue: [Track] = []
     var queueIndex: Int?
 
@@ -84,6 +86,11 @@ final class MusicStore {
         if let data = UserDefaults.standard.data(forKey: Self.playlistsKey),
            let saved = try? JSONDecoder().decode([Playlist].self, from: data) {
             playlists = saved
+        }
+
+        if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
+           let saved = try? JSONDecoder().decode([Track].self, from: data) {
+            recentTracks = saved
         }
 
         statusCancellable = player.publisher(for: \.timeControlStatus)
@@ -402,6 +409,29 @@ final class MusicStore {
         UserDefaults.standard.set(data, forKey: Self.playlistsKey)
     }
 
+    // MARK: Recently played
+
+    private static let recentLimit = 20
+
+    func clearRecents() {
+        recentTracks = []
+        persistRecents()
+    }
+
+    private func recordListen(_ track: Track) {
+        recentTracks.removeAll { $0.id == track.id }
+        recentTracks.insert(track, at: 0)
+        if recentTracks.count > Self.recentLimit {
+            recentTracks = Array(recentTracks.prefix(Self.recentLimit))
+        }
+        persistRecents()
+    }
+
+    private func persistRecents() {
+        guard let data = try? JSONEncoder().encode(recentTracks) else { return }
+        UserDefaults.standard.set(data, forKey: Self.recentsKey)
+    }
+
     // MARK: Playback
 
     func play(_ track: Track, from list: [Track]) {
@@ -414,6 +444,7 @@ final class MusicStore {
 
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
+        recordListen(track)
         progress = 0
         trackDuration = 0
         setUpAudioSession()

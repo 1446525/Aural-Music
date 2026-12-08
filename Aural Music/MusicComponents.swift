@@ -84,6 +84,42 @@ struct TrackArtworkImage: View {
     }
 }
 
+struct PlaylistArtworkView: View {
+    let store: MusicStore
+    let tracks: [Track]
+    var size: CGFloat
+    var cornerRadius: CGFloat? = nil
+
+    private var coverTrack: Track? {
+        tracks.first { store.artwork(for: $0) != nil } ?? tracks.first
+    }
+
+    var body: some View {
+        Group {
+            if let coverTrack, let image = store.artwork(for: coverTrack) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    AuralPalette.elevated
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: size * 0.3, weight: .medium))
+                        .foregroundStyle(AuralPalette.coral)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(.rect(cornerRadius: cornerRadius ?? size * 0.17, style: .continuous))
+        .task(id: coverTrack?.id) {
+            if let coverTrack {
+                await store.loadArtwork(for: coverTrack)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct TrackRow: View {
     let store: MusicStore
     let track: Track

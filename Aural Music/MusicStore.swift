@@ -10,6 +10,12 @@ struct Track: Codable, Identifiable, Hashable {
     let artist: String
 }
 
+struct Playlist: Codable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var trackIDs: [Track.ID]
+}
+
 private struct GitHubContent: Decodable {
     let name: String
     let type: String
@@ -42,11 +48,13 @@ final class MusicStore {
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
     private static let favoritesKey = "aural.favorites"
+    private static let playlistsKey = "aural.playlists"
 
     let player = AVPlayer()
 
     var tracks: [Track] = []
     var favorites: [Track] = []
+    var playlists: [Playlist] = []
     var queue: [Track] = []
     var queueIndex: Int?
 
@@ -71,6 +79,11 @@ final class MusicStore {
         if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
             favorites = saved
+        }
+
+        if let data = UserDefaults.standard.data(forKey: Self.playlistsKey),
+           let saved = try? JSONDecoder().decode([Playlist].self, from: data) {
+            playlists = saved
         }
 
         statusCancellable = player.publisher(for: \.timeControlStatus)
@@ -312,6 +325,81 @@ final class MusicStore {
     private func persistFavorites() {
         guard let data = try? JSONEncoder().encode(favorites) else { return }
         UserDefaults.standard.set(data, forKey: Self.favoritesKey)
+    }
+
+    // MARK: Playlists
+
+    func createPlaylist(named name: String) -> Playlist {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let playlist = Playlist(
+            id: UUID().uuidString,
+            name: trimmed.isEmpty ? "New Playlist" : trimmed,
+            trackIDs: []
+        )
+        playlists.append(playlist)
+        persistPlaylists()
+        return playlist
+    }
+
+    func renamePlaylist(_ id: Playlist.ID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[index].name = trimmed
+        persistPlaylists()
+    }
+
+    func deletePlaylist(_ id: Playlist.ID) {
+        playlists.removeAll { $0.id == id }
+        persistPlaylists()
+    }
+
+    func playlist(_ id: Playlist.ID) -> Playlist? {
+        playlists.first { $0.id == id }
+    }
+
+    func songs(in playlist: Playlist) -> [Track] {
+        playlist.trackIDs.compactMap { trackID in
+            tracks.first { $0.id == trackID }
+        }
+    }
+
+    func add(_ track: Track, toPlaylist id: Playlist.ID) {
+        guard let index = playlists.firstIndex(where: { $0.id == id }),
+              !playlists[index].trackIDs.contains(track.id)
+        else { return }
+        playlists[index].trackIDs.append(track.id)
+        persistPlaylists()
+    }
+
+    func removeTrack(_ track: Track, fromPlaylist id: Playlist.ID) {
+        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[index].trackIDs.removeAll { $0 == track.id }
+        persistPlaylists()
+    }
+
+    func moveTracks(inPlaylist id: Playlist.ID, from source: IndexSet, to destination: Int) {
+        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[index].trackIDs.move(fromOffsets: source, toOffset: destination)
+        persistPlaylists()
+    }
+
+    func play(_ playlist: Playlist, shuffled: Bool = false) {
+        let list = songs(in: playlist)
+        guard let first = list.first else {
+            errorMessage = "Add a song to this playlist first."
+            return
+        }
+        if shuffled, list.count > 1 {
+            let mixed = list.shuffled()
+            play(mixed[0], from: mixed)
+        } else {
+            play(first, from: list)
+        }
+    }
+
+    private func persistPlaylists() {
+        guard let data = try? JSONEncoder().encode(playlists) else { return }
+        UserDefaults.standard.set(data, forKey: Self.playlistsKey)
     }
 
     // MARK: Playback

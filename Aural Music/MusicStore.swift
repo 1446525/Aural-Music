@@ -434,12 +434,56 @@ final class MusicStore {
 
     // MARK: Playback
 
+    enum RepeatMode: String {
+        case off
+        case all
+        case one
+    }
+
+    var isShuffled = false
+    var repeatMode: RepeatMode = .off
+    private var shuffleBaseQueue: [Track]?
+
     func play(_ track: Track, from list: [Track]) {
         let source = list.isEmpty ? [track] : list
-        guard let index = source.firstIndex(where: { $0.id == track.id }) else { return }
-        queue = source
-        queueIndex = index
+        guard source.contains(where: { $0.id == track.id }) else { return }
+        if isShuffled {
+            shuffleBaseQueue = source
+            queue = [track] + source.filter { $0.id != track.id }.shuffled()
+            queueIndex = 0
+        } else {
+            shuffleBaseQueue = nil
+            queue = source
+            queueIndex = source.firstIndex(where: { $0.id == track.id })
+        }
         startCurrentTrack()
+    }
+
+    func toggleShuffle() {
+        isShuffled.toggle()
+        guard let current = currentTrack else { return }
+        if isShuffled {
+            shuffleBaseQueue = queue
+            queue = [current] + queue.filter { $0.id != current.id }.shuffled()
+            queueIndex = 0
+        } else {
+            if let base = shuffleBaseQueue,
+               let index = base.firstIndex(where: { $0.id == current.id }) {
+                queue = base
+                queueIndex = index
+            } else {
+                queueIndex = queue.firstIndex(where: { $0.id == current.id })
+            }
+            shuffleBaseQueue = nil
+        }
+    }
+
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
     }
 
     private func startCurrentTrack() {
@@ -481,12 +525,21 @@ final class MusicStore {
     }
 
     func skipToNext() {
-        guard let queueIndex, queueIndex + 1 < queue.count else {
+        guard let queueIndex else { return }
+        if queueIndex + 1 < queue.count {
+            self.queueIndex = queueIndex + 1
+            startCurrentTrack()
+        } else if repeatMode == .all, !queue.isEmpty {
+            if isShuffled, let current = currentTrack, queue.count > 1 {
+                queue = [current] + queue.filter { $0.id != current.id }.shuffled()
+                self.queueIndex = 0
+            } else {
+                self.queueIndex = 0
+            }
+            startCurrentTrack()
+        } else {
             errorMessage = "There isn't another track in this queue yet."
-            return
         }
-        self.queueIndex = queueIndex + 1
-        startCurrentTrack()
     }
 
     func skipToPrevious() {
@@ -723,8 +776,22 @@ final class MusicStore {
 
     private func handleTrackEnd() {
         guard let queueIndex else { return }
-        if queueIndex + 1 < queue.count {
+        if repeatMode == .one {
+            player.seek(to: .zero)
+            progress = 0
+            playbackAnchorDate = Date()
+            player.play()
+            updateNowPlayingInfo()
+        } else if queueIndex + 1 < queue.count {
             self.queueIndex = queueIndex + 1
+            startCurrentTrack()
+        } else if repeatMode == .all, !queue.isEmpty {
+            if isShuffled, let current = currentTrack, queue.count > 1 {
+                queue = [current] + queue.filter { $0.id != current.id }.shuffled()
+                self.queueIndex = 0
+            } else {
+                self.queueIndex = 0
+            }
             startCurrentTrack()
         } else {
             progress = 1

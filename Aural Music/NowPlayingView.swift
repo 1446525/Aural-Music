@@ -13,6 +13,14 @@ struct NowPlayingView: View {
         showLyrics || store.isLoadingLyrics || store.lyrics != nil
     }
 
+    private var repeatAccessibilityLabel: String {
+        switch store.repeatMode {
+        case .off: "Turn repeat all on"
+        case .all: "Turn repeat one on"
+        case .one: "Turn repeat off"
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -141,7 +149,36 @@ struct NowPlayingView: View {
                 .accessibilityLabel("Next track")
             }
 
-            Spacer(minLength: 40)
+            HStack(spacing: 60) {
+                Button {
+                    withAnimation(.snappy) { store.toggleShuffle() }
+                } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(store.isShuffled ? AuralPalette.coral : AuralPalette.muted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.isShuffled ? "Turn shuffle off" : "Turn shuffle on")
+                .accessibilityAddTraits(store.isShuffled ? .isSelected : [])
+
+                Button {
+                    withAnimation(.snappy) { store.cycleRepeatMode() }
+                } label: {
+                    Image(systemName: store.repeatMode == .one ? "repeat.1" : "repeat")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(store.repeatMode == .off ? AuralPalette.muted : AuralPalette.coral)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(repeatAccessibilityLabel)
+                .accessibilityAddTraits(store.repeatMode == .off ? [] : .isSelected)
+            }
+            .padding(.top, 14)
+
+            Spacer(minLength: 20)
         }
         .background {
             ZStack {

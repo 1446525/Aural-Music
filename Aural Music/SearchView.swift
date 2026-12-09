@@ -3,9 +3,14 @@ import SwiftUI
 struct SearchView: View {
     let store: MusicStore
     @State private var query = ""
+    @FocusState private var isSearchFocused: Bool
 
     private var isSearching: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var isFieldEmpty: Bool {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -47,6 +52,10 @@ struct SearchView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
+                .focused($isSearchFocused)
+                .onSubmit {
+                    store.saveSearch(query)
+                }
             if !query.isEmpty {
                 Button {
                     query = ""
@@ -66,8 +75,11 @@ struct SearchView: View {
     @ViewBuilder
     private var resultsContent: some View {
         if isSearching {
+            suggestionsRows
             onlineResults
             libraryResults
+        } else if isSearchFocused && !store.recentLookups.isEmpty {
+            recentSearches
         } else if !store.isConnected {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Connect to include your own library in search. Online results work without it.")
@@ -106,6 +118,84 @@ struct SearchView: View {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var recentSearches: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Recent searches")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    withAnimation(.snappy) { store.clearSearchHistory() }
+                } label: {
+                    Text("Clear all")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AuralPalette.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear recent searches")
+            }
+
+            ForEach(store.recentLookups, id: \.self) { term in
+                Button {
+                    query = term
+                    isSearchFocused = false
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(AuralPalette.muted)
+                            .frame(width: 24)
+                        Text(term)
+                            .font(.system(size: 15))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(AuralPalette.muted)
+                    }
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Search \(term) again")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var suggestionsRows: some View {
+        let suggestions = store.suggestions(for: query)
+        if !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(suggestions, id: \.self) { suggestion in
+                    Button {
+                        query = suggestion
+                        isSearchFocused = false
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(AuralPalette.muted)
+                                .frame(width: 24)
+                            Text(suggestion)
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Search \(suggestion)")
                 }
             }
         }
@@ -157,6 +247,7 @@ struct SearchView: View {
                     .foregroundStyle(.white)
                 ForEach(results) { track in
                     SongRow(store: store, track: track) {
+                        store.saveSearch(query)
                         store.play(track, from: results)
                     }
                 }

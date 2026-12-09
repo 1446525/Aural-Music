@@ -1453,7 +1453,7 @@ final class MusicStore {
                 self.webResults = results
                 self.webSearchFailed = false
                 self.isLoadingWebResults = false
-                self.rememberLookup(query)
+                self.lastWebQuery = query
             }
         }
         webSearchTask = task
@@ -1468,6 +1468,7 @@ final class MusicStore {
     }
 
     func play(_ result: WebResult) {
+        saveSearch(lastWebQuery)
         let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
         if let thumbnail = result.thumbnailURL {
             webArtworkURLs[track.id] = thumbnail
@@ -1772,6 +1773,7 @@ final class MusicStore {
 
     var playCounts: [String: Int] = [:]
     var recentLookups: [String] = []
+    var lastWebQuery = ""
     var listenedSeconds: [String: Double] = [:]
     var dailyListenedSeconds: [String: Double] = [:]
     @ObservationIgnored private var lastPlayedTime: Double = 0
@@ -1913,13 +1915,38 @@ final class MusicStore {
         UserDefaults.standard.set(data, forKey: Self.playCountsKey)
     }
 
-    private func rememberLookup(_ query: String) {
+    func saveSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return }
         recentLookups.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
         recentLookups.insert(trimmed, at: 0)
-        if recentLookups.count > 20 { recentLookups = Array(recentLookups.prefix(20)) }
+        if recentLookups.count > 8 { recentLookups = Array(recentLookups.prefix(8)) }
         UserDefaults.standard.set(recentLookups, forKey: Self.lookupsKey)
+    }
+
+    func clearSearchHistory() {
+        recentLookups = []
+        UserDefaults.standard.set(recentLookups, forKey: Self.lookupsKey)
+    }
+
+    func suggestions(for term: String) -> [String] {
+        let query = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard query.count >= 2 else { return [] }
+        var seen: Set<String> = []
+        var results: [String] = []
+        for artist in artists where artist.name.lowercased().contains(query) {
+            if seen.insert(artist.name.lowercased()).inserted {
+                results.append(artist.name)
+            }
+        }
+        for track in tracks {
+            let title = Self.cleanedDisplayTrack(track).title
+            guard title.lowercased().contains(query) else { continue }
+            if seen.insert(title.lowercased()).inserted {
+                results.append(title)
+            }
+        }
+        return Array(results.prefix(6))
     }
 
     private func tasteSeeds() -> [String] {
@@ -2044,6 +2071,7 @@ final class MusicStore {
     }
 
     func play(_ result: WebResult, from list: [WebResult]) {
+        saveSearch(lastWebQuery)
         let tracks = list.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
         guard let track = tracks.first(where: { $0.id == "piped:\(result.videoID)" }) else { return }
         if let thumbnail = result.thumbnailURL {

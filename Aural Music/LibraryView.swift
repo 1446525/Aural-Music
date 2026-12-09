@@ -273,6 +273,14 @@ private struct AISettingsSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Section("AI consensus") {
+                    Text("Groq and AI Horde independently identify each song's title and credited artists. Groq reconciles disagreements using both answers and any Geometry Dash or Newgrounds match.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("AI Horde uses a public queue of community-operated workers. Song filenames and lookup hints are sent to those workers; a response can take up to a minute. If Horde is unavailable, the app continues with Groq and music-database checks.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section("Manual names") {
                     Text("Open the ⋯ menu beside any song and choose Edit song info to override the AI's answer.")
                         .font(.footnote)
@@ -298,7 +306,7 @@ private struct AISettingsSheet: View {
                         }
                     }
                 } footer: {
-                    Text("Every song goes through Groq once and the answer is saved, so normal use costs nothing extra. Re-running clears the saved names and asks again, which uses more of your Groq allowance.")
+                    Text("Verified names are cached. Re-running clears them and asks both AI providers again; this uses more of your Groq allowance and may wait in AI Horde's queue.")
                 }
             }
             .navigationTitle("AI Rename")

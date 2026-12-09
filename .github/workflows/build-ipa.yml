@@ -81,6 +81,9 @@ jobs:
           cp -R "Aural Music.app" Payload/
           zip -qr "$GITHUB_WORKSPACE/Aural-Music-Unsigned.ipa" Payload
           rm -rf Payload
+          unzip -t "$GITHUB_WORKSPACE/Aural-Music-Unsigned.ipa" > /dev/null
+          unzip -l "$GITHUB_WORKSPACE/Aural-Music-Unsigned.ipa" | grep -q "Payload/Aural Music.app/"
+          test "$(stat -f%z "$GITHUB_WORKSPACE/Aural-Music-Unsigned.ipa")" -gt 1000000
       - uses: actions/upload-artifact@v4
         with:
           name: aural-music-unsigned-ipa

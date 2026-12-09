@@ -260,35 +260,120 @@ struct WebResultRow: View {
         store.currentTrack?.id == "piped:\(result.videoID)"
     }
 
+    private var track: Track {
+        Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+    }
+
+    private var isDownloaded: Bool {
+        store.isDownloaded(track)
+    }
+
+    private var downloadProgress: Double? {
+        store.downloadProgress[track.id]
+    }
+
     var body: some View {
-        Button {
-            store.play(result)
-        } label: {
-            HStack(spacing: 12) {
-                ThumbnailView(url: result.thumbnailURL, size: 56)
-                VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 10) {
+            Button {
+                store.play(result)
+            } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    ThumbnailView(url: result.thumbnailURL, size: 56)
+                    if let downloadProgress {
+                        ZStack {
+                            Circle()
+                                .fill(AuralPalette.background.opacity(0.8))
+                            Circle()
+                                .trim(from: 0, to: max(downloadProgress, 0.06))
+                                .stroke(AuralPalette.coral, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .padding(2)
+                        }
+                        .frame(width: 24, height: 24)
+                        .offset(x: 6, y: 6)
+                    } else if isDownloaded {
+                        ZStack {
+                            Circle()
+                                .fill(AuralPalette.coral)
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(AuralPalette.background)
+                        }
+                        .frame(width: 24, height: 24)
+                        .offset(x: 6, y: 6)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Play \(result.title) by \(result.artist)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Button {
+                    store.play(result)
+                } label: {
                     Text(result.title)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(isCurrent ? AuralPalette.coral : .white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play \(result.title) by \(result.artist)")
+
+                NavigationLink {
+                    ArtistView(store: store, artistName: result.artist, channelID: result.channelID)
+                } label: {
                     Text(result.artist)
                         .font(.system(size: 13))
                         .foregroundStyle(AuralPalette.muted)
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                Spacer(minLength: 0)
-                if result.duration > 0 {
-                    Text(durationLabel)
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(AuralPalette.muted)
-                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open \(result.artist)")
             }
-            .contentShape(Rectangle())
+
+            Spacer(minLength: 0)
+
+            if result.duration > 0 {
+                Text(durationLabel)
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(AuralPalette.muted)
+            }
+
+            Menu {
+                if let downloadProgress {
+                    Button {} label: {
+                        Label("Downloading \(Int(downloadProgress * 100))%", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(true)
+                } else if isDownloaded {
+                    Button(role: .destructive) {
+                        store.removeDownload(track)
+                    } label: {
+                        Label("Remove download", systemImage: "arrow.down.circle.fill")
+                    }
+                } else {
+                    Button {
+                        Task { await store.download(track) }
+                    } label: {
+                        Label("Download", systemImage: "arrow.down.circle")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(AuralPalette.muted)
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Options for \(result.title)")
         }
-        .buttonStyle(.plain)
         .padding(.vertical, 4)
-        .accessibilityLabel("Play \(result.title) by \(result.artist)")
     }
 
     private var durationLabel: String {

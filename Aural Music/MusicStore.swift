@@ -22,6 +22,7 @@ struct WebResult: Codable, Identifiable, Hashable {
     let artist: String
     let duration: Int
     let thumbnailURL: URL?
+    var channelID: String? = nil
 
     var id: String { videoID }
 }
@@ -1003,6 +1004,81 @@ final class MusicStore {
         return nil
     }
 
+    // MARK: Online artist profile
+
+    var artistVideos: [WebResult] = []
+    var isLoadingArtistProfile = false
+    var artistProfileFailed = false
+
+    private struct RemoteChannelVideos: Decodable {
+        struct Thumbnail: Decodable {
+            let url: String
+            let width: Int?
+        }
+
+        struct Video: Decodable {
+            let title: String
+            let videoId: String
+            let author: String?
+            let authorId: String?
+            let lengthSeconds: Int?
+            let videoThumbnails: [Thumbnail]?
+        }
+
+        let videos: [Video]
+    }
+
+    func loadArtistProfile(name: String, channelID: String?) async {
+        guard !isLoadingArtistProfile else { return }
+        isLoadingArtistProfile = true
+        artistProfileFailed = false
+        artistVideos = []
+        defer { isLoadingArtistProfile = false }
+        guard let videos = await Self.pipedChannelVideos(channelID: channelID, name: name) else {
+            artistProfileFailed = true
+            return
+        }
+        artistVideos = videos
+        for result in videos {
+            if let thumbnail = result.thumbnailURL {
+                webArtworkURLs["piped:\(result.videoID)"] = thumbnail
+            }
+        }
+        persistWebArtwork()
+    }
+
+    private static func pipedChannelVideos(channelID: String?, name: String) async -> [WebResult]? {
+        if let channelID, !channelID.isEmpty, let base = await workingInstance(),
+           let url = URL(string: "\(base)/api/v1/channels/\(channelID)/videos") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(RemoteChannelVideos.self, from: data) {
+                var seen: Set<String> = []
+                let videos = decoded.videos.compactMap { video -> WebResult? in
+                    guard seen.insert(video.videoId).inserted else { return nil }
+                    let thumbnail = video.videoThumbnails?
+                        .sorted { ($0.width ?? 0) > ($1.width ?? 0) }
+                        .first?.url
+                    return WebResult(
+                        videoID: video.videoId,
+                        title: video.title,
+                        artist: video.author ?? name,
+                        duration: video.lengthSeconds ?? 0,
+                        thumbnailURL: thumbnail.flatMap { URL(string: $0) },
+                        channelID: video.authorId ?? channelID
+                    )
+                }
+                if !videos.isEmpty { return videos }
+            }
+        }
+        guard let results = await pipedSearch(name) else { return nil }
+        let matching = results.filter { matchScore($0.artist, name) >= 0.6 }
+        return matching.isEmpty ? nil : matching
+    }
+
     // MARK: Song database lookup (LRCLIB, Deezer and iTunes)
 
     private struct DatabaseMatch: Decodable {
@@ -1535,6 +1611,7 @@ final class MusicStore {
         let videoId: String?
         let title: String
         let author: String?
+        let authorId: String?
         let lengthSeconds: Int?
         let videoThumbnails: [Thumbnail]?
     }
@@ -1594,7 +1671,8 @@ final class MusicStore {
                     title: item.title,
                     artist: item.author ?? "YouTube",
                     duration: item.lengthSeconds ?? 0,
-                    thumbnailURL: thumbnail.flatMap { URL(string: $0) }
+                    thumbnailURL: thumbnail.flatMap { URL(string: $0) },
+                    channelID: item.authorId
                 )
             }
             if mapped.isEmpty { return nil }
@@ -2429,8 +2507,12 @@ final class MusicStore {
 
     private static func downloadFileName(for track: Track) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_()[]"))
-        let cleaned = track.id.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
-        return cleaned.isEmpty ? "\(track.id.hashValue).mp3" : cleaned
+        var cleaned = track.id.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
+        guard !cleaned.isEmpty else { return "\(track.id.hashValue).mp3" }
+        if pipedVideoID(for: track) != nil {
+            cleaned += ".m4a"
+        }
+        return cleaned
     }
 
     private static func downloadFileExists(named fileName: String) -> Bool {

@@ -102,6 +102,7 @@ struct ListenView: View {
                 precacheBar(progress)
             }
             mixList
+            favoriteRadioShelf
             if !store.artists.isEmpty {
                 artistsShelf
             }
@@ -306,6 +307,60 @@ struct ListenView: View {
             ForEach(Array(store.tracks.prefix(10))) { track in
                 TrackCard(store: store, track: track) {
                     store.play(track, from: store.tracks)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var favoriteRadioShelf: some View {
+        if let artist = store.favoriteRadioArtist {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("My radio · \(artist)")
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    if store.isBuildingRadioMix {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Button {
+                            Task { await store.refreshFavoriteRadio() }
+                        } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(AuralPalette.muted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Refresh my radio")
+                    }
+                }
+
+                if store.favoriteRadioMix.isEmpty {
+                    Text(store.isBuildingRadioMix ? "Building your radio…" : "Tap refresh to load the mix.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AuralPalette.muted)
+                } else {
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(store.favoriteRadioMix) { result in
+                                TrackCard(store: store, track: recommendationTrack(result)) {
+                                    store.play(result, from: store.favoriteRadioMix)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .scrollIndicators(.hidden)
+                    .padding(.horizontal, -16)
+                }
+            }
+            .task(id: artist) {
+                if store.favoriteRadioMix.isEmpty && !store.isBuildingRadioMix {
+                    await store.refreshFavoriteRadio()
                 }
             }
         }

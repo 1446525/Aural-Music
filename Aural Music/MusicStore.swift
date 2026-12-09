@@ -202,6 +202,11 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([String: Date].self, from: data) {
             playlistLastPlayedAt = saved
         }
+        favoriteRadioArtist = UserDefaults.standard.string(forKey: Self.favoriteRadioArtistKey)
+        if let data = UserDefaults.standard.data(forKey: Self.favoriteRadioMixKey),
+           let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
+            favoriteRadioMix = saved
+        }
 
         if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
@@ -2971,6 +2976,98 @@ final class MusicStore {
         let upcoming = queueIndex.map { max(queue.count - $0 - 1, 0) } ?? 0
         if upcoming <= 2 {
             Task { await extendRadio() }
+        }
+    }
+
+    // MARK: Favorite artist radio
+
+    private static let favoriteRadioArtistKey = "aural.favoriteRadioArtist"
+    private static let favoriteRadioMixKey = "aural.favoriteRadioMix"
+
+    var favoriteRadioArtist: String?
+    var favoriteRadioMix: [WebResult] = []
+    var isBuildingRadioMix = false
+
+    func setFavoriteRadioArtist(_ name: String?) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        favoriteRadioArtist = (trimmed?.isEmpty == false) ? trimmed : nil
+        favoriteRadioMix = []
+        UserDefaults.standard.set(favoriteRadioArtist, forKey: Self.favoriteRadioArtistKey)
+        persistFavoriteRadioMix()
+        if favoriteRadioArtist != nil {
+            Task { await refreshFavoriteRadio() }
+        }
+    }
+
+    func refreshFavoriteRadio() async {
+        guard let artist = favoriteRadioArtist, !isBuildingRadioMix else { return }
+        guard isCurrentlyReachable else {
+            connectivityIssue = true
+            return
+        }
+        isBuildingRadioMix = true
+        defer { isBuildingRadioMix = false }
+
+        let seedTracks = favoriteRadioSeedTracks(artist: artist)
+        var queries = ["\(artist) radio", "songs like \(artist)"]
+        if let top = seedTracks.first {
+            queries.insert("\(top.artist) \(top.title)", at: 0)
+        }
+        var found: [WebResult] = []
+        var seen: Set<String> = []
+        let libraryTitles = tracks.map { Self.cleanedDisplayTrack($0).title }
+        for query in queries.prefix(3) {
+            guard let results = await Self.pipedSearch(query) else { continue }
+            for result in results.prefix(6) {
+                guard seen.insert(result.videoID).inserted else { continue }
+                guard !isBlocked(result) else { continue }
+                guard result.duration == 0 || (result.duration >= 45 && result.duration <= 900) else { continue }
+                let known = libraryTitles.contains { Self.matchScore($0, result.title) >= 0.8 }
+                guard !known else { continue }
+                found.append(result)
+            }
+            if found.count >= 12 { break }
+        }
+        guard !found.isEmpty else {
+            errorMessage = "The radio couldn't find songs for \(artist) yet. Try again later."
+            return
+        }
+
+        let candidates = found.map {
+            DiscoveryEngine.CandidateInput(videoID: $0.videoID, title: $0.title, artist: $0.artist, duration: $0.duration, popularity: 0.5)
+        }
+        let radioSeeds = ["radio station: \(artist)"] + seedTracks.map { "\($0.title) — \($0.artist)" }
+        if let ranked = await discovery.rerank(candidates: candidates, seeds: radioSeeds) {
+            let scores = Dictionary(uniqueKeysWithValues: ranked.map { ($0.videoID, $0.score) })
+            found.sort { (scores[$0.videoID] ?? 0) > (scores[$1.videoID] ?? 0) }
+        }
+        found = Self.removingDuplicates(found)
+        favoriteRadioMix = Array(found.prefix(12))
+        for result in favoriteRadioMix {
+            if let thumbnail = result.thumbnailURL {
+                webArtworkURLs["piped:\(result.videoID)"] = thumbnail
+            }
+        }
+        registerPipedTracks(favoriteRadioMix.map {
+            Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist)
+        })
+        persistWebArtwork()
+        persistFavoriteRadioMix()
+    }
+
+    private func favoriteRadioSeedTracks(artist: String) -> [Track] {
+        let artistTracks = (tracks + pipedTracks).compactMap { track -> (Track, Double)? in
+            let display = Self.cleanedDisplayTrack(track)
+            guard Self.normalizedForMatch(display.artist) == Self.normalizedForMatch(artist) else { return nil }
+            let score = Double(playCounts[track.id] ?? 0) + (listenedSeconds[track.id] ?? 0) / 90.0
+            return (track, score)
+        }
+        return artistTracks.sorted { $0.1 > $1.1 }.prefix(3).map(\.0)
+    }
+
+    private func persistFavoriteRadioMix() {
+        if let data = try? JSONEncoder().encode(favoriteRadioMix) {
+            UserDefaults.standard.set(data, forKey: Self.favoriteRadioMixKey)
         }
     }
 

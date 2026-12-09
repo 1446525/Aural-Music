@@ -90,6 +90,20 @@ struct ArtistView: View {
                 } label: {
                     Label("Shuffle songs", systemImage: "shuffle")
                 }
+                Divider()
+                if store.favoriteRadioArtist == artistName {
+                    Button(role: .destructive) {
+                        store.setFavoriteRadioArtist(nil)
+                    } label: {
+                        Label("Remove my radio station", systemImage: "dot.radiowaves.left.and.right.slash")
+                    }
+                } else {
+                    Button {
+                        store.setFavoriteRadioArtist(artistName)
+                    } label: {
+                        Label("Set as my radio station", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 18, weight: .semibold))

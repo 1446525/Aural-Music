@@ -8,6 +8,7 @@ struct NowPlayingView: View {
     @State private var scrubValue: Double?
     @State private var showLyrics = false
     @State private var isShowingQueue = false
+    @State private var artistSheet: ArtistName?
     @Namespace private var lyricsNamespace
 
     private var showLyricsToggle: Bool {
@@ -46,10 +47,17 @@ struct NowPlayingView: View {
                             .foregroundStyle(.white)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-                        Text(track.artist)
-                            .font(.system(size: 15))
-                            .foregroundStyle(AuralPalette.muted)
-                            .lineLimit(1)
+                        Button {
+                            artistSheet = ArtistName(name: track.artist)
+                        } label: {
+                            Text(track.artist)
+                                .font(.system(size: 15))
+                                .foregroundStyle(AuralPalette.muted)
+                                .lineLimit(1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(track.artist)")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
@@ -85,6 +93,12 @@ struct NowPlayingView: View {
         }
         .sheet(isPresented: $isShowingQueue) {
             QueueView(store: store)
+        }
+        .sheet(item: $artistSheet) { artist in
+            NavigationStack {
+                ArtistView(store: store, artistName: artist.name)
+            }
+            .preferredColorScheme(.dark)
         }
     }
 

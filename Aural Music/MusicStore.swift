@@ -34,6 +34,12 @@ struct Download: Codable, Identifiable, Hashable {
     var id: String { track.id }
 }
 
+struct Artist: Identifiable, Hashable {
+    let name: String
+
+    var id: String { name }
+}
+
 private struct GitHubContent: Decodable {
     let name: String
     let type: String
@@ -162,6 +168,10 @@ final class MusicStore {
             playCounts = saved
         }
         recentLookups = UserDefaults.standard.stringArray(forKey: Self.lookupsKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.listenedSecondsKey),
+           let saved = try? JSONDecoder().decode([String: Double].self, from: data) {
+            listenedSeconds = saved
+        }
         if let data = UserDefaults.standard.data(forKey: Self.recommendationsKey),
            let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
             recommendations = saved
@@ -1731,9 +1741,73 @@ final class MusicStore {
 
     private static let playCountsKey = "aural.playCounts"
     private static let lookupsKey = "aural.lookups"
+    private static let listenedSecondsKey = "aural.listenedSeconds"
 
     var playCounts: [String: Int] = [:]
     var recentLookups: [String] = []
+    var listenedSeconds: [String: Double] = [:]
+    @ObservationIgnored private var lastPlayedTime: Double = 0
+    @ObservationIgnored private var listenedSincePersist: Double = 0
+
+    var artists: [Artist] {
+        var songCounts: [String: Int] = [:]
+        for track in tracks {
+            let name = Self.cleanedDisplayTrack(track).artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name != "Unknown artist" else { continue }
+            songCounts[name, default: 0] += 1
+        }
+        return songCounts.keys
+            .map { Artist(name: $0) }
+            .sorted { left, right in
+                let leftCount = songCounts[left.name] ?? 0
+                let rightCount = songCounts[right.name] ?? 0
+                if leftCount != rightCount { return leftCount > rightCount }
+                return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
+            }
+    }
+
+    func songs(by artistName: String) -> [Track] {
+        tracks
+            .filter { Self.cleanedDisplayTrack($0).artist == artistName }
+            .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    func artworkTrack(for artistName: String) -> Track? {
+        songs(by: artistName).first
+    }
+
+    func listenedTime(for artistName: String) -> Double {
+        songs(by: artistName).reduce(0) { $0 + (listenedSeconds[$1.id] ?? 0) }
+    }
+
+    func playArtist(_ artistName: String) {
+        let list = songs(by: artistName)
+        guard let first = list.first else { return }
+        play(first, from: list)
+    }
+
+    func shuffleArtist(_ artistName: String) {
+        let list = songs(by: artistName)
+        guard let first = list.first else { return }
+        play(first, from: list.shuffled())
+    }
+
+    private func recordListenedTime(_ currentTime: Double) {
+        defer { lastPlayedTime = currentTime }
+        guard let track = currentTrack else { return }
+        let delta = currentTime - lastPlayedTime
+        guard delta > 0, delta < 10 else { return }
+        listenedSeconds[track.id, default: 0] += delta
+        listenedSincePersist += delta
+        guard listenedSincePersist >= 15 else { return }
+        listenedSincePersist = 0
+        persistListenedSeconds()
+    }
+
+    private func persistListenedSeconds() {
+        guard let data = try? JSONEncoder().encode(listenedSeconds) else { return }
+        UserDefaults.standard.set(data, forKey: Self.listenedSecondsKey)
+    }
 
     private func persistPlayCounts() {
         guard let data = try? JSONEncoder().encode(playCounts) else { return }
@@ -2283,6 +2357,7 @@ final class MusicStore {
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         recordListen(track)
+        lastPlayedTime = 0
         progress = 0
         trackDuration = 0
         setUpAudioSession()
@@ -2727,6 +2802,7 @@ final class MusicStore {
         trackDuration = item.duration.seconds
         progress = min(max(currentTime / item.duration.seconds, 0), 1)
         playbackAnchorDate = Date()
+        recordListenedTime(currentTime)
         updateNowPlayingInfo()
         if let track = currentTrack {
             loadLyricsIfNeeded(for: track, duration: item.duration.seconds)

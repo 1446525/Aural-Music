@@ -234,6 +234,7 @@ struct ListenView: View {
                 recentShelf
             }
             quickPicksShelf
+            artistsShelf
             allSongsList
         case .playlists:
             playlistsShelf
@@ -287,6 +288,14 @@ struct ListenView: View {
                 TrackCard(store: store, track: track) {
                     store.play(track, from: store.tracks)
                 }
+            }
+        }
+    }
+
+    private var artistsShelf: some View {
+        Shelf(title: "Artists") {
+            ForEach(store.artists) { artist in
+                ArtistCard(store: store, artist: artist)
             }
         }
     }

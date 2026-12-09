@@ -220,6 +220,68 @@ struct PlaylistCard: View {
     }
 }
 
+struct ArtistName: Identifiable, Hashable {
+    let name: String
+
+    var id: String { name }
+}
+
+struct ArtistCard: View {
+    let store: MusicStore
+    let artist: Artist
+
+    private var songsText: String {
+        let count = store.songs(by: artist.name).count
+        return count == 1 ? "1 song" : "\(count) songs"
+    }
+
+    var body: some View {
+        NavigationLink {
+            ArtistView(store: store, artistName: artist.name)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Group {
+                    if let track = store.artworkTrack(for: artist.name),
+                       let image = store.artwork(for: track) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            AuralPalette.elevated
+                            Image(systemName: "person.fill")
+                                .font(.system(size: 44, weight: .medium))
+                                .foregroundStyle(AuralPalette.muted)
+                        }
+                    }
+                }
+                .frame(width: 148, height: 148)
+                .clipShape(Circle())
+                .task(id: artist.name) {
+                    if let track = store.artworkTrack(for: artist.name) {
+                        await store.loadArtwork(for: track)
+                    }
+                }
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(artist.name)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(songsText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(AuralPalette.muted)
+                        .lineLimit(1)
+                }
+                .frame(width: 148, alignment: .leading)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(artist.name), \(songsText)")
+    }
+}
+
 struct SongRow: View {
     let store: MusicStore
     let track: Track
@@ -244,8 +306,8 @@ struct SongRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onPlay) {
-                HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Button(action: onPlay) {
                     ZStack(alignment: .bottomTrailing) {
                         TrackArtworkImage(track: track, store: store, size: 56, cornerRadius: 6)
                         if let downloadProgress {
@@ -272,21 +334,37 @@ struct SongRow: View {
                             .offset(x: 6, y: 6)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 3) {
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play \(track.title) by \(track.artist)")
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Button(action: onPlay) {
                         Text(track.title)
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(isCurrent ? AuralPalette.coral : .white)
                             .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Play \(track.title) by \(track.artist)")
+
+                    NavigationLink {
+                        ArtistView(store: store, artistName: track.artist)
+                    } label: {
                         Text(track.artist)
                             .font(.system(size: 13))
                             .foregroundStyle(AuralPalette.muted)
                             .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(track.artist)")
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Play \(track.title) by \(track.artist)")
 
             Spacer(minLength: 0)
 
@@ -401,27 +479,34 @@ struct MiniPlayer: View {
     let onExpand: () -> Void
     let onPlayPause: () -> Void
     let onNext: () -> Void
+    let onArtist: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
             Button(action: onExpand) {
                 HStack(spacing: 12) {
                     TrackArtworkImage(track: track, store: store, size: 40, cornerRadius: 6)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(track.title)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(track.artist)
-                            .font(.system(size: 12))
-                            .foregroundStyle(AuralPalette.muted)
-                            .lineLimit(1)
-                    }
+                    Text(track.title)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Show now playing: \(track.title)")
+
+            Button(action: onArtist) {
+                Text(track.artist)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AuralPalette.muted)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open \(track.artist)")
 
             Spacer(minLength: 0)
 

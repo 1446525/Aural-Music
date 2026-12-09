@@ -1598,6 +1598,7 @@ final class MusicStore {
                 self.webSearchFailed = false
                 self.isLoadingWebResults = false
                 self.lastWebQuery = query
+                self.preloadLookupResults(results)
             }
         }
         webSearchTask = task
@@ -3212,8 +3213,8 @@ final class MusicStore {
     private func startPipedTrack(track: Track, videoID: String, resumeAt: Double? = nil, video: Bool = false) async {
         do {
             let streamURL = video
-                ? try await Self.pipedVideoStreamURL(videoID: videoID)
-                : try await Self.pipedAudioURL(videoID: videoID)
+                ? try await cachedVideoStreamURL(videoID: videoID)
+                : try await cachedAudioStreamURL(videoID: videoID)
             guard currentTrack?.id == track.id else { return }
             player.replaceCurrentItem(with: AVPlayerItem(url: streamURL))
             if let resumeAt {
@@ -3261,6 +3262,50 @@ final class MusicStore {
         isVideoMode = enabled
         isVideoLoading = enabled
         loadCurrentSource(resumeAt: resumeSeconds > 0 ? resumeSeconds : nil)
+    }
+
+    // MARK: Lookup preload
+
+    // Stream URLs resolved ahead of time so playing a looked-up song
+    // skips the API roundtrip and starts buffering immediately.
+    @ObservationIgnored private var resolvedAudioStreams: [String: (url: URL, date: Date)] = [:]
+    @ObservationIgnored private var resolvedVideoStreams: [String: (url: URL, date: Date)] = [:]
+    private static let streamResolutionTTL: TimeInterval = 600
+    private var isPreloadingLookups = false
+
+    func preloadLookupResults(_ results: [WebResult]) {
+        guard isCurrentlyReachable, !isPreloadingLookups else { return }
+        let candidates = results.prefix(5).filter { resolvedAudioStreams[$0.videoID] == nil }
+        guard !candidates.isEmpty else { return }
+        isPreloadingLookups = true
+        Task {
+            defer { isPreloadingLookups = false }
+            for result in candidates {
+                guard isCurrentlyReachable else { break }
+                _ = try? await cachedAudioStreamURL(videoID: result.videoID)
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+    }
+
+    private func cachedAudioStreamURL(videoID: String) async throws -> URL {
+        if let cached = resolvedAudioStreams[videoID],
+           Date().timeIntervalSince(cached.date) < Self.streamResolutionTTL {
+            return cached.url
+        }
+        let url = try await Self.pipedAudioURL(videoID: videoID)
+        resolvedAudioStreams[videoID] = (url, Date())
+        return url
+    }
+
+    private func cachedVideoStreamURL(videoID: String) async throws -> URL {
+        if let cached = resolvedVideoStreams[videoID],
+           Date().timeIntervalSince(cached.date) < Self.streamResolutionTTL {
+            return cached.url
+        }
+        let url = try await Self.pipedVideoStreamURL(videoID: videoID)
+        resolvedVideoStreams[videoID] = (url, Date())
+        return url
     }
 
     static func streamURL(for track: Track) -> URL {
@@ -3367,8 +3412,8 @@ final class MusicStore {
         if let videoID = Self.pipedVideoID(for: track) {
             do {
                 let url = isVideoMode
-                    ? try await Self.pipedVideoStreamURL(videoID: videoID)
-                    : try await Self.pipedAudioURL(videoID: videoID)
+                    ? try await cachedVideoStreamURL(videoID: videoID)
+                    : try await cachedAudioStreamURL(videoID: videoID)
                 return AVPlayerItem(url: url)
             } catch {
                 return nil

@@ -6,26 +6,33 @@ struct ContentView: View {
     @State private var artistSheet: ArtistName?
 
     var body: some View {
-        TabView {
-            Tab("Home", systemImage: "house.fill") {
-                NavigationStack {
-                    ListenView(store: store)
+        ZStack {
+            TabView {
+                Tab("Home", systemImage: "house.fill") {
+                    NavigationStack {
+                        ListenView(store: store)
+                    }
+                }
+
+                Tab("Search", systemImage: "magnifyingglass", role: .search) {
+                    NavigationStack {
+                        SearchView(store: store)
+                    }
+                }
+
+                Tab("Library", systemImage: "music.note.list") {
+                    NavigationStack {
+                        LibraryView(store: store)
+                    }
                 }
             }
+            .tint(.white)
 
-            Tab("Search", systemImage: "magnifyingglass", role: .search) {
-                NavigationStack {
-                    SearchView(store: store)
-                }
-            }
-
-            Tab("Library", systemImage: "music.note.list") {
-                NavigationStack {
-                    LibraryView(store: store)
-                }
+            if store.connectivityIssue {
+                ConnectivityErrorView(store: store)
+                    .zIndex(2)
             }
         }
-        .tint(.white)
         .tabViewBottomAccessory {
             if let track = store.currentTrack {
                 MiniPlayer(

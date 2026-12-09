@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import MediaPlayer
+import Network
 import Observation
 
 struct Track: Codable, Identifiable, Hashable {
@@ -153,6 +154,7 @@ final class MusicStore {
     var isConnected = false
     var isPlaying = false
     var errorMessage: String?
+    var connectivityIssue = false
     var progress = 0.0
     var trackDuration = 0.0
     var playbackAnchorDate = Date()
@@ -165,8 +167,17 @@ final class MusicStore {
     private var statusCancellable: AnyCancellable?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private let networkMonitor = NWPathMonitor()
+    private var isCurrentlyReachable = true
 
     init() {
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                self?.isCurrentlyReachable = path.status == .satisfied
+            }
+        }
+        networkMonitor.start(queue: DispatchQueue(label: "aural.networkMonitor"))
+
         if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
             favorites = saved
@@ -270,8 +281,33 @@ final class MusicStore {
             errorMessage = nil
             startPolling()
         } catch {
-            errorMessage = error.localizedDescription
+            reportError(error.localizedDescription, error: error)
         }
+    }
+
+    // MARK: Connectivity
+
+    static func isOfflineError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+             .internationalRoamingOff, .dnsLookupFailed, .cannotFindHost, .cannotConnectToHost:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func reportError(_ message: String, error: Error? = nil) {
+        if let error, Self.isOfflineError(error), !isCurrentlyReachable {
+            connectivityIssue = true
+        } else {
+            errorMessage = message
+        }
+    }
+
+    func dismissConnectivityIssue() {
+        connectivityIssue = false
     }
 
     // Polls the repo every minute so newly uploaded MP3s show up on their own.
@@ -1524,7 +1560,11 @@ final class MusicStore {
             await MainActor.run {
                 guard let results else {
                     self.webResults = []
-                    self.webSearchFailed = true
+                    if !self.isCurrentlyReachable {
+                        self.connectivityIssue = true
+                    } else {
+                        self.webSearchFailed = true
+                    }
                     self.isLoadingWebResults = false
                     return
                 }
@@ -2307,6 +2347,7 @@ final class MusicStore {
         }
         reportProgress(0)
         for result in recommendations {
+            guard isCurrentlyReachable else { break }
             let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
             if isDownloaded(track) {
                 cachedCount += 1
@@ -2331,6 +2372,10 @@ final class MusicStore {
 
     func refreshRecommendations() async {
         guard !isLoadingRecommendations else { return }
+        guard isCurrentlyReachable else {
+            connectivityIssue = true
+            return
+        }
         let seeds = tasteSeeds()
         guard !seeds.isEmpty else {
             errorMessage = "Play a few songs first so Aural can learn what you like."
@@ -2766,7 +2811,7 @@ final class MusicStore {
         } catch {
             try? FileManager.default.removeItem(at: destination)
             if !isPrecache {
-                errorMessage = "Couldn't download \(track.title). Check your connection and try again."
+                reportError("Couldn't download \(track.title). Check your connection and try again.", error: error)
             }
         }
         downloadProgress[track.id] = nil
@@ -2882,7 +2927,7 @@ final class MusicStore {
             updateNowPlayingInfo()
         } catch {
             guard currentTrack?.id == track.id else { return }
-            errorMessage = "That song can't be played right now. Try another result."
+            reportError("That song can't be played right now. Try another result.", error: error)
         }
     }
 

@@ -10,6 +10,58 @@ enum AuralPalette {
     static let paleBlue = Color(red: 0.66, green: 0.87, blue: 1.0)
 }
 
+struct ConnectivityErrorView: View {
+    let store: MusicStore
+
+    var body: some View {
+        ZStack {
+            AuralPalette.background.ignoresSafeArea()
+            VStack(spacing: 22) {
+                Spacer()
+
+                Image("NoInternet")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 210)
+                    .shadow(color: AuralPalette.coral.opacity(0.35), radius: 30, y: 14)
+
+                VStack(spacing: 8) {
+                    Text("No internet connection")
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("Error code 23")
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(AuralPalette.coral)
+                    Text("Check your connection and try again. Downloaded songs still play offline.")
+                        .font(.system(size: 14))
+                        .foregroundStyle(AuralPalette.muted)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(4)
+                        .padding(.horizontal, 36)
+                }
+
+                Spacer()
+
+                Button {
+                    store.dismissConnectivityIssue()
+                } label: {
+                    Text("Try again")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(AuralPalette.coral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 32)
+                .padding(.bottom, 24)
+                .accessibilityLabel("Dismiss the connection error and try again")
+            }
+        }
+        .transition(.opacity)
+    }
+}
+
 struct ConnectLibraryButton: View {
     let store: MusicStore
 

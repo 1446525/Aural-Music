@@ -16,7 +16,7 @@ struct Playlist: Codable, Identifiable, Hashable {
     var trackIDs: [Track.ID]
 }
 
-struct WebResult: Identifiable, Hashable {
+struct WebResult: Codable, Identifiable, Hashable {
     let videoID: String
     let title: String
     let artist: String
@@ -156,6 +156,17 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Download].self, from: data) {
             downloads = saved.filter { Self.downloadFileExists(named: $0.fileName) }
         }
+
+        if let data = UserDefaults.standard.data(forKey: Self.playCountsKey),
+           let saved = try? JSONDecoder().decode([String: Int].self, from: data) {
+            playCounts = saved
+        }
+        recentLookups = UserDefaults.standard.stringArray(forKey: Self.lookupsKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.recommendationsKey),
+           let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
+            recommendations = saved
+        }
+        recommendationReason = UserDefaults.standard.string(forKey: Self.recommendationReasonKey)
         aiDiagnostics = Self.savedAIDiagnostics()
         webArtworkURLs = Self.savedWebArtwork()
 
@@ -1404,6 +1415,7 @@ final class MusicStore {
                 self.webResults = results
                 self.webSearchFailed = false
                 self.isLoadingWebResults = false
+                self.rememberLookup(query)
             }
         }
         webSearchTask = task
@@ -1704,11 +1716,247 @@ final class MusicStore {
             recentTracks = Array(recentTracks.prefix(Self.recentLimit))
         }
         persistRecents()
+        playCounts[track.id, default: 0] += 1
+        persistPlayCounts()
     }
 
     private func persistRecents() {
         guard let data = try? JSONEncoder().encode(recentTracks) else { return }
         UserDefaults.standard.set(data, forKey: Self.recentsKey)
+    }
+
+    // MARK: Taste signals
+
+    private static let playCountsKey = "aural.playCounts"
+    private static let lookupsKey = "aural.lookups"
+
+    var playCounts: [String: Int] = [:]
+    var recentLookups: [String] = []
+
+    private func persistPlayCounts() {
+        guard let data = try? JSONEncoder().encode(playCounts) else { return }
+        UserDefaults.standard.set(data, forKey: Self.playCountsKey)
+    }
+
+    private func rememberLookup(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        recentLookups.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        recentLookups.insert(trimmed, at: 0)
+        if recentLookups.count > 20 { recentLookups = Array(recentLookups.prefix(20)) }
+        UserDefaults.standard.set(recentLookups, forKey: Self.lookupsKey)
+    }
+
+    private func tasteSeeds() -> [String] {
+        let topSongs = playCounts.sorted { $0.value > $1.value }.prefix(8).compactMap { id, count -> String? in
+            let known = tracks.first { $0.id == id } ?? recentTracks.first { $0.id == id }
+            guard let known else { return nil }
+            let display = Self.cleanedDisplayTrack(known)
+            return "\(display.title) — \(display.artist) (\(count) plays)"
+        }
+        let lookups = recentLookups.prefix(6).map { "searched \"\($0)\"" }
+        return Array(topSongs) + lookups
+    }
+
+    // MARK: Recommendations
+
+    var recommendations: [WebResult] = []
+    var recommendationReason: String?
+    var isLoadingRecommendations = false
+
+    func loadRecommendationsIfNeeded() async {
+        guard recommendations.isEmpty, !isLoadingRecommendations else { return }
+        await refreshRecommendations()
+    }
+
+    func refreshRecommendations() async {
+        guard !isLoadingRecommendations else { return }
+        let seeds = tasteSeeds()
+        guard !seeds.isEmpty else {
+            errorMessage = "Play a few songs first so Aural can learn what you like."
+            return
+        }
+        isLoadingRecommendations = true
+        defer { isLoadingRecommendations = false }
+
+        var plan = await Self.groqRecommendationPlan(seeds: seeds)
+        if plan == nil {
+            plan = await Self.hordeRecommendationPlan(seeds: seeds)
+        }
+        guard let plan else {
+            errorMessage = "The AI couldn't suggest anything just now. Try again in a moment."
+            return
+        }
+
+        let libraryTitles = tracks.map { Self.cleanedDisplayTrack($0).title }
+        var found: [WebResult] = []
+        var seen: Set<String> = []
+        for query in plan.queries.prefix(4) {
+            guard let results = await Self.pipedSearch(query) else { continue }
+            for result in results.prefix(6) {
+                guard seen.insert(result.videoID).inserted else { continue }
+                let known = libraryTitles.contains { Self.matchScore($0, result.title) >= 0.8 }
+                guard !known else { continue }
+                found.append(result)
+            }
+        }
+        guard !found.isEmpty else {
+            errorMessage = "Nothing new turned up for your taste yet. Try again after a few more plays."
+            return
+        }
+        recommendations = Array(found.prefix(20))
+        recommendationReason = plan.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        for result in recommendations {
+            if let thumbnail = result.thumbnailURL {
+                webArtworkURLs["piped:\(result.videoID)"] = thumbnail
+            }
+        }
+        persistWebArtwork()
+        persistRecommendations()
+    }
+
+    func play(_ result: WebResult, from list: [WebResult]) {
+        let tracks = list.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
+        guard let track = tracks.first(where: { $0.id == "piped:\(result.videoID)" }) else { return }
+        if let thumbnail = result.thumbnailURL {
+            webArtworkURLs[track.id] = thumbnail
+            persistWebArtwork()
+        }
+        play(track, from: tracks)
+        Task { await loadArtwork(for: track) }
+    }
+
+    private func persistRecommendations() {
+        guard let data = try? JSONEncoder().encode(recommendations) else { return }
+        UserDefaults.standard.set(data, forKey: Self.recommendationsKey)
+        UserDefaults.standard.set(recommendationReason, forKey: Self.recommendationReasonKey)
+    }
+
+    private struct RecommendationPlan: Decodable {
+        let queries: [String]
+        let reason: String?
+    }
+
+    private static let recommendationsKey = "aural.recommendations"
+    private static let recommendationReasonKey = "aural.recommendationReason"
+
+    private static func recommendationPrompt(seeds: [String], jsonOnly: Bool) -> String {
+        let seedList = seeds.map { "- \($0)" }.joined(separator: "\n")
+        let closing = jsonOnly
+            ? #"Return only JSON, with no other words: {"queries":["artist song","artist song"],"reason":"one short sentence about their taste"}"#
+            : #"Reply with JSON only: {"queries":["artist song","artist song"],"reason":"one short sentence about their taste"}"#
+        return """
+        This listener's own library, most played first, plus what they searched for:
+        \(seedList)
+
+        Suggest 4 short search phrases that would find similar but different music for them. Each phrase should be a real song on YouTube, written as "artist title", or an artist name alone. Do not suggest anything already listed above.
+
+        \(closing)
+        """
+    }
+
+    private static func groqRecommendationPlan(seeds: [String]) async -> RecommendationPlan? {
+        guard let apiKey = ApiKeyManager.shared.get(key: groqKey), !apiKey.isEmpty,
+              let url = URL(string: "https://api.groq.com/openai/v1/chat/completions")
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "model": groqModel,
+            "temperature": 0.7,
+            "response_format": ["type": "json_object"],
+            "messages": [["role": "user", "content": recommendationPrompt(seeds: seeds, jsonOnly: false)]]
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        request.httpBody = body
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let chat = try? JSONDecoder().decode(GroqChatResponse.self, from: data),
+              let content = chat.choices.first?.message.content
+        else { return nil }
+        return decodeRecommendationPlan(content)
+    }
+
+    private static func hordeRecommendationPlan(seeds: [String]) async -> RecommendationPlan? {
+        guard let apiKey = configuredHordeAPIKey(),
+              let url = URL(string: "https://aihorde.net/api/v2/generate/text/async")
+        else { return nil }
+        let payload: [String: Any] = [
+            "prompt": recommendationPrompt(seeds: seeds, jsonOnly: true),
+            "params": [
+                "max_length": 512,
+                "max_context_length": 4096,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "rep_pen": 1.05
+            ],
+            "allow_downgrade": true
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
+        request.setValue("Aural-Music:1.0:github.com/1446525/Aural-Music", forHTTPHeaderField: "Client-Agent")
+        request.httpBody = body
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
+              let submission = try? JSONDecoder().decode(HordeSubmitResponse.self, from: data),
+              let text = await pollHordeText(submission.id)
+        else { return nil }
+        return decodeRecommendationPlan(text)
+    }
+
+    private static func pollHordeText(_ id: String) async -> String? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(60))
+        guard let url = URL(string: "https://aihorde.net/api/v2/generate/text/status/\(id)") else { return nil }
+        while clock.now < deadline {
+            if Task.isCancelled { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.setValue("Aural-Music:1.0:github.com/1446525/Aural-Music", forHTTPHeaderField: "Client-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let status = try? JSONDecoder().decode(HordeStatus.self, from: data)
+            else { return nil }
+            if status.done == true || status.faulted == true {
+                for generation in status.generations ?? [] where generation.state == nil || generation.state?.lowercased() == "ok" {
+                    if !generation.text.isEmpty { return generation.text }
+                }
+                return nil
+            }
+            guard (try? await Task.sleep(for: .seconds(3))) != nil else { return nil }
+        }
+        await cancelHordeRequest(id)
+        return nil
+    }
+
+    private static func decodeRecommendationPlan(_ text: String) -> RecommendationPlan? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutFence = trimmed
+            .replacingOccurrences(of: #"^```(?:json)?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\s*```$"#, with: "", options: .regularExpression)
+        var candidates = [withoutFence]
+        if let start = withoutFence.firstIndex(of: "{"),
+           let end = withoutFence.lastIndex(of: "}"), start <= end {
+            candidates.append(String(withoutFence[start...end]))
+        }
+        for candidate in candidates {
+            guard let data = candidate.data(using: .utf8),
+                  let plan = try? JSONDecoder().decode(RecommendationPlan.self, from: data)
+            else { continue }
+            let queries = plan.queries
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !queries.isEmpty else { continue }
+            return RecommendationPlan(queries: queries, reason: plan.reason)
+        }
+        return nil
     }
 
     // MARK: Playback

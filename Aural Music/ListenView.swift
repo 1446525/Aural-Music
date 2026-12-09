@@ -84,6 +84,7 @@ struct ListenView: View {
     private var content: some View {
         switch filter {
         case .all:
+            recommendationsShelf
             if !store.recentTracks.isEmpty {
                 recentShelf
             }
@@ -105,6 +106,71 @@ struct ListenView: View {
             }
         case .favorites:
             favoritesList
+        }
+    }
+
+    private var recommendationsShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Made for you")
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    Task { await store.refreshRecommendations() }
+                } label: {
+                    if store.isLoadingRecommendations {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(AuralPalette.muted)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AuralPalette.muted)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isLoadingRecommendations)
+                .accessibilityLabel("Refresh recommendations")
+            }
+
+            if let reason = store.recommendationReason, !store.recommendations.isEmpty {
+                Text(reason)
+                    .font(.system(size: 13))
+                    .foregroundStyle(AuralPalette.muted)
+                    .lineLimit(2)
+            }
+
+            if store.recommendations.isEmpty {
+                Text(
+                    store.isLoadingRecommendations
+                        ? "Learning what you like…"
+                        : "Play a few songs and Aural will suggest music for you."
+                )
+                .font(.system(size: 13))
+                .foregroundStyle(AuralPalette.muted)
+                .padding(.vertical, 8)
+            } else {
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(store.recommendations) { result in
+                            TrackCard(store: store, track: Track(
+                                id: "piped:\(result.videoID)",
+                                title: result.title,
+                                artist: result.artist
+                            )) {
+                                store.play(result, from: store.recommendations)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .scrollIndicators(.hidden)
+                .padding(.horizontal, -16)
+            }
+        }
+        .task {
+            await store.loadRecommendationsIfNeeded()
         }
     }
 

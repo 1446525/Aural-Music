@@ -2105,25 +2105,75 @@ final class MusicStore {
             if groups[key] == nil { order.append(key) }
             groups[key, default: []].append(result)
         }
-        let deduped = order.compactMap { key -> WebResult? in
-            guard let group = groups[key] else { return nil }
+
+        // Merge groups whose keys are near-identical or one a subset of the
+        // other (extra words, empty artist fields), as long as the artists
+        // are compatible — "New Soul" and "New Soul Yael Naim" are one song.
+        var canonicalKeys: [String] = []
+        var mergedGroups: [String: [WebResult]] = [:]
+        for key in order {
+            let tokens = Set(key.split(separator: " ").map(String.init))
+            guard !tokens.isEmpty else { continue }
+            var target: String?
+            for existing in canonicalKeys {
+                let existingTokens = Set(existing.split(separator: " ").map(String.init))
+                let smaller = tokens.count <= existingTokens.count ? tokens : existingTokens
+                let larger = tokens.count <= existingTokens.count ? existingTokens : tokens
+                let overlap = smaller.intersection(larger).count
+                let compatible = groups[key]!.contains { mine in
+                    mergedGroups[existing]!.contains { theirs in
+                        artistsCompatible(mine.artist, theirs.artist)
+                    }
+                }
+                if (overlap == smaller.count && smaller.count >= 2)
+                    || (Double(overlap) / Double(larger.count) >= 0.75 && overlap >= 2),
+                   compatible {
+                    target = existing
+                    break
+                }
+            }
+            if let target {
+                mergedGroups[target, default: []].append(contentsOf: groups[key]!)
+            } else {
+                canonicalKeys.append(key)
+                mergedGroups[key] = groups[key]
+            }
+        }
+
+        let deduped = canonicalKeys.compactMap { key -> WebResult? in
+            guard let group = mergedGroups[key], !group.isEmpty else { return nil }
             guard group.count > 1 else { return group.first }
             return group.max { artistMatchScore($0, group: group) < artistMatchScore($1, group: group) } ?? group.first
         }
         return deduped + ungrouped
     }
 
+    private static func artistsCompatible(_ a: String, _ b: String) -> Bool {
+        let x = compactedText(a)
+        let y = compactedText(b)
+        if x.isEmpty || y.isEmpty { return true }
+        return x == y || x.contains(y) || y.contains(x)
+    }
+
     private static func duplicateKey(for title: String, artist: String) -> String {
         var normalized = title.lowercased()
         normalized = normalized.replacingOccurrences(
-            of: #"\([^)]*\)|\[[^\]]*\]"#,
+            of: #"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}"#,
             with: " ",
             options: .regularExpression
         )
+        if let cut = normalized.range(of: #"\b(feat|ft|featuring)\b.*"#, options: .regularExpression) {
+            normalized = String(normalized[..<cut.lowerBound])
+        }
         let noise = [
             "official music video", "official video", "official audio", "lyrics",
             "lyric video", "visualizer", "audio", "remastered", "remaster",
-            "music video", "mv", "m/v", "hd", "hq", "4k"
+            "music video", "mv", "m/v", "hd", "hq", "4k",
+            "remix", "cover", "live", "version", "edit", "performance",
+            "session", "unplugged", "demo", "instrumental", "karaoke",
+            "nightcore", "sped up", "slowed", "reverb", "mashup",
+            "español", "sub español", "subtitulada", "video oficial",
+            "official", "video", "full song", "full"
         ]
         for word in noise {
             normalized = normalized.replacingOccurrences(of: word, with: " ")
@@ -2131,7 +2181,15 @@ final class MusicStore {
         let titleTokens = normalized
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
-        let compactArtist = compactedText(artist)
+        var artistForFiltering = artist
+        if compactedText(artistForFiltering).isEmpty {
+            // No artist given: try to pull one out of "Artist - Title".
+            let parts = normalized.components(separatedBy: " - ")
+            if parts.count >= 2, !compactedText(parts[0]).isEmpty {
+                artistForFiltering = parts[0]
+            }
+        }
+        let compactArtist = compactedText(artistForFiltering)
         let songTokens = titleTokens.filter { token in
             let compactToken = compactedText(token)
             guard !compactToken.isEmpty, !compactArtist.isEmpty else { return true }

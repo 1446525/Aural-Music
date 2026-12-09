@@ -171,10 +171,22 @@ struct LibraryView: View {
             )
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(store.playlists) { playlist in
+                ForEach(sortedPlaylists) { playlist in
                     playlistRow(playlist)
                 }
             }
+        }
+    }
+
+    private var sortedPlaylists: [Playlist] {
+        store.playlists.sorted { a, b in
+            let playsA = store.playlistPlayCounts[a.id] ?? 0
+            let playsB = store.playlistPlayCounts[b.id] ?? 0
+            if playsA != playsB { return playsA > playsB }
+            let dateA = store.playlistLastPlayedAt[a.id] ?? .distantPast
+            let dateB = store.playlistLastPlayedAt[b.id] ?? .distantPast
+            if dateA != dateB { return dateA > dateB }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
     }
 

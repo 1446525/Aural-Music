@@ -28,6 +28,18 @@ struct PlaylistDetailView: View {
         return lines.joined(separator: "\n")
     }
 
+    private var songCountLine: String {
+        guard let playlist else { return "" }
+        let count = songs.count
+        let countText = count == 1 ? "1 song" : "\(count) songs"
+        let plays = store.playlistPlayCounts[playlist.id] ?? 0
+        if plays > 0 {
+            let playsText = plays == 1 ? "played once" : "played \(plays) times"
+            return "\(countText) · \(playsText)"
+        }
+        return countText
+    }
+
     var body: some View {
         ZStack {
             AuralPalette.background.ignoresSafeArea()
@@ -170,7 +182,7 @@ struct PlaylistDetailView: View {
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                Text(songs.count == 1 ? "1 song" : "\(songs.count) songs")
+                Text(songCountLine)
                     .font(.system(size: 13))
                     .foregroundStyle(AuralPalette.muted)
             }

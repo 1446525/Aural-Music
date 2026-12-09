@@ -194,6 +194,14 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
             pipedTracks = saved
         }
+        if let data = UserDefaults.standard.data(forKey: Self.playlistPlayCountsKey),
+           let saved = try? JSONDecoder().decode([String: Int].self, from: data) {
+            playlistPlayCounts = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.playlistLastPlayedKey),
+           let saved = try? JSONDecoder().decode([String: Date].self, from: data) {
+            playlistLastPlayedAt = saved
+        }
 
         if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
@@ -1867,6 +1875,14 @@ final class MusicStore {
 
     func deletePlaylist(_ id: Playlist.ID) {
         playlists.removeAll { $0.id == id }
+        playlistPlayCounts[id] = nil
+        playlistLastPlayedAt[id] = nil
+        if let data = try? JSONEncoder().encode(playlistPlayCounts) {
+            UserDefaults.standard.set(data, forKey: Self.playlistPlayCountsKey)
+        }
+        if let data = try? JSONEncoder().encode(playlistLastPlayedAt) {
+            UserDefaults.standard.set(data, forKey: Self.playlistLastPlayedKey)
+        }
         persistPlaylists()
     }
 
@@ -2012,6 +2028,7 @@ final class MusicStore {
     }
 
     func play(_ playlist: Playlist, shuffled: Bool = false) {
+        recordPlaylistPlay(playlist.id)
         let list = songs(in: playlist)
         guard let first = list.first else {
             errorMessage = "Add a song to this playlist first."
@@ -2022,6 +2039,23 @@ final class MusicStore {
             play(mixed[0], from: mixed)
         } else {
             play(first, from: list)
+        }
+    }
+
+    private static let playlistPlayCountsKey = "aural.playlistPlayCounts"
+    private static let playlistLastPlayedKey = "aural.playlistLastPlayed"
+
+    var playlistPlayCounts: [String: Int] = [:]
+    var playlistLastPlayedAt: [String: Date] = [:]
+
+    private func recordPlaylistPlay(_ id: String) {
+        playlistPlayCounts[id, default: 0] += 1
+        playlistLastPlayedAt[id] = Date()
+        if let data = try? JSONEncoder().encode(playlistPlayCounts) {
+            UserDefaults.standard.set(data, forKey: Self.playlistPlayCountsKey)
+        }
+        if let data = try? JSONEncoder().encode(playlistLastPlayedAt) {
+            UserDefaults.standard.set(data, forKey: Self.playlistLastPlayedKey)
         }
     }
 

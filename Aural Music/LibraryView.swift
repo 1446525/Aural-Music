@@ -277,7 +277,7 @@ private struct AISettingsSheet: View {
                     Text("Groq and AI Horde independently identify each song's title and credited artists. Groq reconciles disagreements using both answers and any Geometry Dash or Newgrounds match.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Text("AI Horde uses a public queue of community-operated workers. Song filenames and lookup hints are sent to those workers; a response can take up to a minute. If Horde is unavailable, the app continues with Groq and music-database checks.")
+                    Text("AI Horde uses your personal API key with its public queue of community-operated workers. Song filenames and lookup hints are sent to those workers; a response can take up to a minute. If your key is missing or Horde is unavailable, the app continues with Groq and music-database checks.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

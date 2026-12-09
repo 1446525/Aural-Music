@@ -60,6 +60,7 @@ final class MusicStore {
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
     private static let groqKey = "GROQ_API_KEY"
+    private static let hordeKey = "AI_HORDE_API_KEY"
     private static let groqModelKey = "aural.groqModel"
     static let availableGroqModels = [
         "llama-3.3-70b-versatile",
@@ -562,8 +563,20 @@ final class MusicStore {
         }
     }
 
+    private static func configuredHordeAPIKey() -> String? {
+        if let key = ApiKeyManager.shared.get(key: hordeKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !key.isEmpty {
+            return key
+        }
+        let bundleKey = Bundle.main.object(forInfoDictionaryKey: hordeKey) as? String
+        guard let key = bundleKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else { return nil }
+        return key
+    }
+
     private static func hordeClean(_ files: [String], hints: [String: GDHint]) async -> [String: CachedTitle]? {
         guard !files.isEmpty,
+              let apiKey = configuredHordeAPIKey(),
               let url = URL(string: "https://aihorde.net/api/v2/generate/text/async") else { return nil }
 
         let fileNames = files.map { "- \($0)" }.joined(separator: "\n")
@@ -603,7 +616,7 @@ final class MusicStore {
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("0000000000", forHTTPHeaderField: "apikey")
+        request.setValue(apiKey, forHTTPHeaderField: "apikey")
         request.setValue("Aural-Music:1.0:github.com/1446525/Aural-Music", forHTTPHeaderField: "Client-Agent")
         request.httpBody = body
 

@@ -650,13 +650,15 @@ final class MusicStore {
             struct Entry: Decodable {
                 let title: String?
                 struct Artist: Decodable { let name: String? }
-                struct Album: Decodable { let coverXL: String? }
+                struct Album: Decodable {
+                    let coverXL: String?
+
+                    enum CodingKeys: String, CodingKey {
+                        case coverXL = "cover_xl"
+                    }
+                }
                 let artist: Artist?
                 let album: Album?
-                enum CodingKeys: String, CodingKey {
-                    case title, artist, album
-                    case coverXL = "cover_xl"
-                }
             }
             let data: [Entry]?
         }

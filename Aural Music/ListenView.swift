@@ -180,6 +180,18 @@ struct ListenView: View {
                     .accessibilityLabel("Shuffle your mix")
                 }
             }
+            .contextMenu {
+                Button(role: .destructive) {
+                    withAnimation(.snappy) { store.doNotRecommend(first) }
+                } label: {
+                    Label("Don't recommend this song", systemImage: "hand.thumbsdown")
+                }
+                Button(role: .destructive) {
+                    withAnimation(.snappy) { store.doNotRecommendArtist(first) }
+                } label: {
+                    Label("Don't recommend this artist", systemImage: "person.crop.circle.badge.xmark")
+                }
+            }
         }
     }
 
@@ -191,6 +203,18 @@ struct ListenView: View {
             ForEach(store.recommendations) { result in
                 SongRow(store: store, track: recommendationTrack(result)) {
                     store.play(result, from: store.recommendations)
+                }
+                .contextMenu {
+                    Button(role: .destructive) {
+                        withAnimation(.snappy) { store.doNotRecommend(result) }
+                    } label: {
+                        Label("Don't recommend this song", systemImage: "hand.thumbsdown")
+                    }
+                    Button(role: .destructive) {
+                        withAnimation(.snappy) { store.doNotRecommendArtist(result) }
+                    } label: {
+                        Label("Don't recommend this artist", systemImage: "person.crop.circle.badge.xmark")
+                    }
                 }
             }
         }

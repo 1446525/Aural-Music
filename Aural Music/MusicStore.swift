@@ -167,6 +167,8 @@ final class MusicStore {
             recommendations = saved
         }
         recommendationReason = UserDefaults.standard.string(forKey: Self.recommendationReasonKey)
+        blockedSongKeys = UserDefaults.standard.stringArray(forKey: Self.blockedSongsKey) ?? []
+        blockedArtists = UserDefaults.standard.stringArray(forKey: Self.blockedArtistsKey) ?? []
         aiDiagnostics = Self.savedAIDiagnostics()
         webArtworkURLs = Self.savedWebArtwork()
 
@@ -1752,6 +1754,7 @@ final class MusicStore {
             let known = tracks.first { $0.id == id } ?? recentTracks.first { $0.id == id }
             guard let known else { return nil }
             let display = Self.cleanedDisplayTrack(known)
+            guard !blockedArtists.contains(Self.normalizedForMatch(display.artist)) else { return nil }
             return "\(display.title) — \(display.artist) (\(count) plays)"
         }
         let lookups = recentLookups.prefix(6).map { "searched \"\($0)\"" }
@@ -1760,13 +1763,52 @@ final class MusicStore {
 
     // MARK: Recommendations
 
+    private static let blockedSongsKey = "aural.blockedSongs"
+    private static let blockedArtistsKey = "aural.blockedArtists"
+
     var recommendations: [WebResult] = []
     var recommendationReason: String?
     var isLoadingRecommendations = false
+    var blockedSongKeys: [String] = []
+    var blockedArtists: [String] = []
 
     func loadRecommendationsIfNeeded() async {
         guard recommendations.isEmpty, !isLoadingRecommendations else { return }
         await refreshRecommendations()
+    }
+
+    func doNotRecommend(_ result: WebResult) {
+        let key = "\(Self.normalizedForMatch(result.artist))|\(Self.normalizedForMatch(result.title))"
+        if !blockedSongKeys.contains(key) {
+            blockedSongKeys.append(key)
+        }
+        recommendations.removeAll { $0.videoID == result.videoID }
+        persistRecommendationBlocks()
+        persistRecommendations()
+    }
+
+    func doNotRecommendArtist(_ result: WebResult) {
+        let artist = Self.normalizedForMatch(result.artist)
+        guard !artist.isEmpty else { return }
+        if !blockedArtists.contains(artist) {
+            blockedArtists.append(artist)
+        }
+        recommendations.removeAll { Self.normalizedForMatch($0.artist) == artist }
+        persistRecommendationBlocks()
+        persistRecommendations()
+    }
+
+    private func isBlocked(_ result: WebResult) -> Bool {
+        let artist = Self.normalizedForMatch(result.artist)
+        guard !artist.isEmpty else { return false }
+        if blockedArtists.contains(artist) { return true }
+        let key = "\(artist)|\(Self.normalizedForMatch(result.title))"
+        return blockedSongKeys.contains(key)
+    }
+
+    private func persistRecommendationBlocks() {
+        UserDefaults.standard.set(blockedSongKeys, forKey: Self.blockedSongsKey)
+        UserDefaults.standard.set(blockedArtists, forKey: Self.blockedArtistsKey)
     }
 
     func refreshRecommendations() async {
@@ -1779,9 +1821,21 @@ final class MusicStore {
         isLoadingRecommendations = true
         defer { isLoadingRecommendations = false }
 
-        var plan = await Self.groqRecommendationPlan(seeds: seeds)
+        let blockedSongNames = blockedSongKeys.compactMap { key -> String? in
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            return parts.count == 2 ? "\(parts[1]) by \(parts[0])" : nil
+        }
+        var plan = await Self.groqRecommendationPlan(
+            seeds: seeds,
+            blockedArtists: blockedArtists,
+            blockedSongs: blockedSongNames
+        )
         if plan == nil {
-            plan = await Self.hordeRecommendationPlan(seeds: seeds)
+            plan = await Self.hordeRecommendationPlan(
+                seeds: seeds,
+                blockedArtists: blockedArtists,
+                blockedSongs: blockedSongNames
+            )
         }
         guard let plan else {
             errorMessage = "The AI couldn't suggest anything just now. Try again in a moment."
@@ -1795,6 +1849,7 @@ final class MusicStore {
             guard let results = await Self.pipedSearch(query) else { continue }
             for result in results.prefix(6) {
                 guard seen.insert(result.videoID).inserted else { continue }
+                guard !isBlocked(result) else { continue }
                 let known = libraryTitles.contains { Self.matchScore($0, result.title) >= 0.8 }
                 guard !known else { continue }
                 found.append(result)
@@ -1840,22 +1895,39 @@ final class MusicStore {
     private static let recommendationsKey = "aural.recommendations"
     private static let recommendationReasonKey = "aural.recommendationReason"
 
-    private static func recommendationPrompt(seeds: [String], jsonOnly: Bool) -> String {
+    private static func recommendationPrompt(
+        seeds: [String],
+        blockedArtists: [String],
+        blockedSongs: [String],
+        jsonOnly: Bool
+    ) -> String {
         let seedList = seeds.map { "- \($0)" }.joined(separator: "\n")
         let closing = jsonOnly
             ? #"Return only JSON, with no other words: {"queries":["artist song","artist song"],"reason":"one short sentence about their taste"}"#
             : #"Reply with JSON only: {"queries":["artist song","artist song"],"reason":"one short sentence about their taste"}"#
+        var avoidLines: [String] = []
+        if !blockedArtists.isEmpty {
+            avoidLines.append("Never suggest any of these artists: \(blockedArtists.joined(separator: ", ")).")
+        }
+        if !blockedSongs.isEmpty {
+            avoidLines.append("Never suggest any of these songs: \(blockedSongs.joined(separator: ", ")).")
+        }
+        let avoidSection = avoidLines.isEmpty ? "" : "\n" + avoidLines.joined(separator: "\n") + "\n"
         return """
         This listener's own library, most played first, plus what they searched for:
         \(seedList)
-
+        \(avoidSection)
         Suggest 4 short search phrases that would find similar but different music for them. Each phrase should be a real song on YouTube, written as "artist title", or an artist name alone. Do not suggest anything already listed above.
 
         \(closing)
         """
     }
 
-    private static func groqRecommendationPlan(seeds: [String]) async -> RecommendationPlan? {
+    private static func groqRecommendationPlan(
+        seeds: [String],
+        blockedArtists: [String],
+        blockedSongs: [String]
+    ) async -> RecommendationPlan? {
         guard let apiKey = ApiKeyManager.shared.get(key: groqKey), !apiKey.isEmpty,
               let url = URL(string: "https://api.groq.com/openai/v1/chat/completions")
         else { return nil }
@@ -1864,11 +1936,17 @@ final class MusicStore {
         request.timeoutInterval = 30
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let prompt = recommendationPrompt(
+            seeds: seeds,
+            blockedArtists: blockedArtists,
+            blockedSongs: blockedSongs,
+            jsonOnly: false
+        )
         let payload: [String: Any] = [
             "model": groqModel,
             "temperature": 0.7,
             "response_format": ["type": "json_object"],
-            "messages": [["role": "user", "content": recommendationPrompt(seeds: seeds, jsonOnly: false)]]
+            "messages": [["role": "user", "content": prompt]]
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         request.httpBody = body
@@ -1880,12 +1958,21 @@ final class MusicStore {
         return decodeRecommendationPlan(content)
     }
 
-    private static func hordeRecommendationPlan(seeds: [String]) async -> RecommendationPlan? {
+    private static func hordeRecommendationPlan(
+        seeds: [String],
+        blockedArtists: [String],
+        blockedSongs: [String]
+    ) async -> RecommendationPlan? {
         guard let apiKey = configuredHordeAPIKey(),
               let url = URL(string: "https://aihorde.net/api/v2/generate/text/async")
         else { return nil }
         let payload: [String: Any] = [
-            "prompt": recommendationPrompt(seeds: seeds, jsonOnly: true),
+            "prompt": recommendationPrompt(
+                seeds: seeds,
+                blockedArtists: blockedArtists,
+                blockedSongs: blockedSongs,
+                jsonOnly: true
+            ),
             "params": [
                 "max_length": 512,
                 "max_context_length": 4096,

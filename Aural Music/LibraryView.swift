@@ -286,6 +286,13 @@ private struct AISettingsSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Section("Diagnostics") {
+                    NavigationLink {
+                        AdminDiagnosticsAccessView(store: store)
+                    } label: {
+                        Label("Admin diagnostics", systemImage: "waveform.path.ecg")
+                    }
+                }
                 Section {
                     Button {
                         guard !isRerunning else { return }

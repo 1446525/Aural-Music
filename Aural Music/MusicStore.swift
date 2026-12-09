@@ -76,6 +76,7 @@ final class MusicStore {
     }
     private static let aiTitlesKey = "aural.aiTitles.v5"
     private static let aiConsensusReviewedKey = "aural.aiConsensusReviewed.v3"
+    private static let aiDiagnosticsKey = "aural.aiDiagnostics.v1"
     private static let manualTitlesKey = "aural.manualTitles"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
@@ -87,6 +88,9 @@ final class MusicStore {
     let player = AVPlayer()
 
     var tracks: [Track] = []
+    var aiDiagnostics: [AIDiagnosticEntry] = []
+    var isGroqConfigured: Bool { !(ApiKeyManager.shared.get(key: Self.groqKey)?.isEmpty ?? true) }
+    var isHordeConfigured: Bool { Self.configuredHordeAPIKey() != nil }
     var favorites: [Track] = []
     var playlists: [Playlist] = []
     var recentTracks: [Track] = []
@@ -125,6 +129,7 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
             recentTracks = saved
         }
+        aiDiagnostics = Self.savedAIDiagnostics()
 
         statusCancellable = player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
@@ -179,6 +184,7 @@ final class MusicStore {
             let fetched = try await Self.fetchTracks(token: token)
             let previousTracks = tracks
             tracks = await Self.cleanedTracks(fetched)
+            aiDiagnostics = Self.savedAIDiagnostics()
             synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
             errorMessage = nil
@@ -210,6 +216,7 @@ final class MusicStore {
         if let fresh = try? await Self.fetchTracks(token: token) {
             let previousTracks = tracks
             tracks = await Self.cleanedTracks(fresh)
+            aiDiagnostics = Self.savedAIDiagnostics()
             synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
         }
@@ -319,6 +326,11 @@ final class MusicStore {
         let horde: CachedTitle
     }
 
+    private struct VerificationResults {
+        let titles: [String: CachedTitle]
+        let confirmedFiles: Set<String>
+    }
+
     private struct HordeSubmitResponse: Decodable {
         let id: String
     }
@@ -351,8 +363,48 @@ final class MusicStore {
         return cached.mapValues { CachedTitle(artist: $0.artist, title: $0.title, coverURL: $0.coverURL) }
     }
 
+    private static func savedAIDiagnostics() -> [AIDiagnosticEntry] {
+        guard let data = UserDefaults.standard.data(forKey: aiDiagnosticsKey),
+              let entries = try? JSONDecoder().decode([AIDiagnosticEntry].self, from: data) else { return [] }
+        return entries
+    }
+
+    private static func persistAIDiagnostics(_ entries: [AIDiagnosticEntry]) {
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        UserDefaults.standard.set(data, forKey: aiDiagnosticsKey)
+    }
+
+    private static func appendAIDiagnostic(_ entry: AIDiagnosticEntry) {
+        var entries = savedAIDiagnostics()
+        entries.append(entry)
+        if entries.count > 300 {
+            entries.removeFirst(entries.count - 300)
+        }
+        persistAIDiagnostics(entries)
+    }
+
+    private static func diagnosticCandidate(_ result: CachedTitle?) -> AIDiagnosticCandidate? {
+        guard let result else { return nil }
+        return AIDiagnosticCandidate(artist: result.artist, title: result.title)
+    }
+
+    func clearAIDiagnostics() {
+        UserDefaults.standard.removeObject(forKey: Self.aiDiagnosticsKey)
+        aiDiagnostics = []
+    }
+
+    private func recordArtworkStatus(trackID: String, status: String, artworkURL: String? = nil) {
+        var entries = Self.savedAIDiagnostics()
+        guard let index = entries.lastIndex(where: { $0.trackID == trackID }) else { return }
+        entries[index].artworkStatus = status
+        if let artworkURL { entries[index].artworkURL = artworkURL }
+        Self.persistAIDiagnostics(entries)
+        aiDiagnostics = entries
+    }
+
     private static func cleanedTracks(_ tracks: [Track]) async -> [Track] {
         var cache = cachedAiTitles()
+        let manual = manualTitles()
         var reviewedIDs = Set(UserDefaults.standard.stringArray(forKey: aiConsensusReviewedKey) ?? [])
         let pending = tracks
             .filter { !reviewedIDs.contains($0.id) && !authoritativeTrackMetadata.keys.contains($0.id) }
@@ -381,34 +433,50 @@ final class MusicStore {
             var results: [String: CachedTitle] = [:]
             var disagreements: [String] = []
             var candidates: [String: IdentificationCandidates] = [:]
+            var decisions: [String: String] = [:]
+            var filenameMatchedFiles: Set<String> = []
 
             for file in batch {
                 switch (groqResults?[file], hordeResults?[file]) {
                 case let (groq?, horde?):
                     if sameIdentification(groq, horde) {
                         results[file] = groq
+                        decisions[file] = "Groq and AI Horde agreed"
                     } else {
                         disagreements.append(file)
                         candidates[file] = IdentificationCandidates(groq: groq, horde: horde)
+                        decisions[file] = "Providers disagreed"
                     }
                 case let (groq?, nil):
                     results[file] = groq
+                    decisions[file] = "Groq answer used"
                 case let (nil, horde?):
                     results[file] = horde
+                    decisions[file] = "AI Horde answer used"
                 case (nil, nil):
-                    break
+                    decisions[file] = "No structured provider answer"
                 }
             }
 
+            var reconciledResults: [String: CachedTitle] = [:]
             if !disagreements.isEmpty, !apiKey.isEmpty {
-                let reconciled = await groqClean(
+                reconciledResults = await groqClean(
                     disagreements,
                     hints: hints,
                     apiKey: apiKey,
                     candidates: candidates
-                )
+                ) ?? [:]
                 for file in disagreements {
-                    results[file] = reconciled?[file] ?? groqResults?[file] ?? hordeResults?[file]
+                    if let reconciled = reconciledResults[file] {
+                        results[file] = reconciled
+                        decisions[file] = "Groq reconciled provider disagreement"
+                    } else if let groq = groqResults?[file] {
+                        results[file] = groq
+                        decisions[file] = "Disagreement fallback to Groq answer"
+                    } else if let horde = hordeResults?[file] {
+                        results[file] = horde
+                        decisions[file] = "Disagreement fallback to AI Horde answer"
+                    }
                 }
             }
 
@@ -416,6 +484,7 @@ final class MusicStore {
             // the lookup itself is the answer.
             for (file, hint) in hints where results[file] == nil {
                 results[file] = hint.title
+                decisions[file] = "Geometry Dash / Newgrounds lookup used"
             }
 
             // For whatever is left, search music databases with the file name.
@@ -423,28 +492,75 @@ final class MusicStore {
             if !missed.isEmpty {
                 for (file, guess) in await filenameSearchResults(for: missed) {
                     results[file] = guess
+                    filenameMatchedFiles.insert(file)
+                    decisions[file] = "Music database match from filename search"
                 }
             }
 
             // Check every guess against real song databases so the saved
             // artist and title are the correct ones, not just a model's guess.
-            let verified = await verifiedResults(results)
+            let verification = await verifiedResults(results)
             for file in batch {
                 // A GD / Newgrounds lookup is exact — never let a database
                 // match from the regular stores override it. Failed lookups
                 // retain a sanitized filename fallback, not downloader tags.
-                let final = hints[file]?.title
-                    ?? verified[file]
+                let verified = verification.titles[file]
+                let resolved = hints[file]?.title
+                    ?? verified
                     ?? cache[file]
                     ?? tracksByID[file].map { CachedTitle(artist: $0.artist, title: $0.title) }
-                guard let final else { continue }
+                guard let resolved else { continue }
                 let coverURL: String?
                 if let hint = hints[file]?.title {
-                    coverURL = verified[file].flatMap { sameIdentification(hint, $0) ? $0.coverURL : nil }
+                    coverURL = verified.flatMap { sameIdentification(hint, $0) ? $0.coverURL : nil }
                 } else {
-                    coverURL = verified[file]?.coverURL ?? final.coverURL
+                    coverURL = verified?.coverURL ?? resolved.coverURL
                 }
-                cache[file] = CachedTitle(artist: final.artist, title: final.title, coverURL: coverURL)
+                let cached = CachedTitle(artist: resolved.artist, title: resolved.title, coverURL: coverURL)
+                cache[file] = cached
+
+                let manualOverride = manual[file]
+                let final = manualOverride ?? cached
+                let decision: String
+                if manualOverride != nil {
+                    decision = "Manual song-name override"
+                } else if hints[file] != nil {
+                    decision = "Authoritative Geometry Dash / Newgrounds lookup used"
+                } else {
+                    decision = decisions[file] ?? "Sanitized filename fallback"
+                }
+                let verificationDescription: String
+                if manualOverride != nil {
+                    verificationDescription = "User-specified name; AI/database verification was not applied."
+                } else if hints[file] != nil {
+                    verificationDescription = "Authoritative Geometry Dash / Newgrounds lookup."
+                } else if verification.confirmedFiles.contains(file) || filenameMatchedFiles.contains(file) {
+                    verificationDescription = "Matched against a song database."
+                } else if results[file] != nil {
+                    verificationDescription = "Checked against song databases; no confident match was found."
+                } else {
+                    verificationDescription = "No provider or database candidate was available to verify."
+                }
+
+                appendAIDiagnostic(AIDiagnosticEntry(
+                    id: UUID().uuidString,
+                    trackID: file,
+                    recordedAt: Date(),
+                    filename: file,
+                    inputArtist: tracksByID[file]?.artist ?? "Unknown artist",
+                    inputTitle: tracksByID[file]?.title ?? "Unknown title",
+                    groqModel: groqModel,
+                    groqAnswer: diagnosticCandidate(groqResults?[file]),
+                    hordeAnswer: diagnosticCandidate(hordeResults?[file]),
+                    reconciledAnswer: diagnosticCandidate(reconciledResults[file]),
+                    lookup: hints[file]?.text,
+                    verification: verificationDescription,
+                    decision: decision,
+                    finalArtist: final.artist,
+                    finalTitle: final.title,
+                    artworkURL: coverURL,
+                    artworkStatus: coverURL == nil ? "No verified artwork URL saved" : "Verified artwork URL saved; image not loaded yet"
+                ))
             }
 
             reviewedIDs.formUnion(batch)
@@ -454,10 +570,29 @@ final class MusicStore {
             UserDefaults.standard.set(reviewedIDs.sorted(), forKey: aiConsensusReviewedKey)
         }
 
-        let manual = manualTitles()
         for (file, metadata) in authoritativeTrackMetadata where tracksByID[file] != nil {
+            let final = manual[file] ?? metadata
             cache[file] = manual[file].map { CachedTitle(artist: $0.artist, title: $0.title) } ?? metadata
             reviewedIDs.insert(file)
+            appendAIDiagnostic(AIDiagnosticEntry(
+                id: UUID().uuidString,
+                trackID: file,
+                recordedAt: Date(),
+                filename: file,
+                inputArtist: tracksByID[file]?.artist ?? "Unknown artist",
+                inputTitle: tracksByID[file]?.title ?? "Unknown title",
+                groqModel: groqModel,
+                groqAnswer: nil,
+                hordeAnswer: nil,
+                reconciledAnswer: nil,
+                lookup: "Exact local metadata override",
+                verification: "Locally curated authoritative artist, title, and cover metadata.",
+                decision: manual[file] == nil ? "Built-in authoritative metadata" : "Manual song-name override",
+                finalArtist: final.artist,
+                finalTitle: final.title,
+                artworkURL: metadata.coverURL,
+                artworkStatus: metadata.coverURL == nil ? "No verified artwork URL saved" : "Verified artwork URL saved; image not loaded yet"
+            ))
         }
         if let data = try? JSONEncoder().encode(cache) {
             UserDefaults.standard.set(data, forKey: aiTitlesKey)
@@ -801,33 +936,37 @@ final class MusicStore {
 
     /// Confirms guesses against LRCLIB and the iTunes Search API, so the
     /// artist and title that get saved are the real ones.
-    private static func verifiedResults(_ results: [String: CachedTitle]) async -> [String: CachedTitle] {
+    private static func verifiedResults(_ results: [String: CachedTitle]) async -> VerificationResults {
         var verified: [String: CachedTitle] = [:]
+        var confirmedFiles: Set<String> = []
         for chunk in chunked(Array(results.map { ($0.key, $0.value) }), size: 8) {
-            await withTaskGroup(of: (String, CachedTitle).self) { group in
+            await withTaskGroup(of: (String, CachedTitle, Bool).self) { group in
                 for (file, guess) in chunk {
                     group.addTask {
                         // A file carrying a Newgrounds song ID resolves exactly.
                         if let id = leadingSongID(inFileName: file),
                            let gd = await gdSongLookup(songID: id) {
-                            return (file, gd)
+                            return (file, gd, true)
                         }
                         // A file named after a GD level should get the song
                         // that level actually uses.
                         if let level = levelCandidate(for: file),
                            let song = await levelSongLookup(levelName: level) {
-                            return (file, song)
+                            return (file, song, true)
                         }
                         if let hit = await databaseMatch(artist: guess.artist, title: guess.title) {
-                            return (file, hit)
+                            return (file, hit, true)
                         }
-                        return (file, guess)
+                        return (file, guess, false)
                     }
                 }
-                for await (file, cleaned) in group { verified[file] = cleaned }
+                for await (file, cleaned, isConfirmed) in group {
+                    verified[file] = cleaned
+                    if isConfirmed { confirmedFiles.insert(file) }
+                }
             }
         }
-        return verified
+        return VerificationResults(titles: verified, confirmedFiles: confirmedFiles)
     }
 
     /// Searches the music databases with nothing but the file name, for songs
@@ -1688,9 +1827,15 @@ final class MusicStore {
         guard artworkImages[track.id] == nil, !artworkLoading.contains(track.id) else { return }
         artworkLoading.insert(track.id)
         defer { artworkLoading.remove(track.id) }
-        var image = await Self.embeddedArtwork(for: track)
-        if image == nil {
-            image = await Self.remoteArtwork(for: track)
+        let embeddedImage = await Self.embeddedArtwork(for: track)
+        var image = embeddedImage
+        if embeddedImage != nil {
+            recordArtworkStatus(trackID: track.id, status: "Embedded artwork loaded")
+        } else if let remote = await Self.remoteArtwork(for: track) {
+            image = remote.image
+            recordArtworkStatus(trackID: track.id, status: "Remote artwork loaded", artworkURL: remote.url)
+        } else {
+            recordArtworkStatus(trackID: track.id, status: "No artwork image found")
         }
         if let image {
             artworkImages[track.id] = image
@@ -1709,37 +1854,39 @@ final class MusicStore {
         return nil
     }
 
-    private static func remoteArtwork(for track: Track) async -> UIImage? {
+    private static func remoteArtwork(for track: Track) async -> (image: UIImage, url: String)? {
         let display = cleanedDisplayTrack(track)
         guard hasKnownArtist(display.artist), !display.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         if let cached = cachedAiTitles()[track.id]?.coverURL, !cached.isEmpty,
            let image = await downloadImage(from: cached) {
-            return image
+            return (image, cached)
         }
-        if let image = await deezerArtwork(for: display) { return image }
-        if let image = await itunesArtwork(for: display) { return image }
+        if let artwork = await deezerArtwork(for: display) { return artwork }
+        if let artwork = await itunesArtwork(for: display) { return artwork }
         return await musicBrainzArtwork(for: display)
     }
 
-    private static func deezerArtwork(for track: Track) async -> UIImage? {
+    private static func deezerArtwork(for track: Track) async -> (image: UIImage, url: String)? {
         let display = cleanedDisplayTrack(track)
         let term = "\(display.artist) \(display.title)".trimmingCharacters(in: .whitespaces)
         guard !term.isEmpty,
               let result = await searchDeezer(term: term, artist: display.artist, title: display.title),
-              let coverURL = result.coverURL else { return nil }
-        return await downloadImage(from: coverURL)
+              let coverURL = result.coverURL,
+              let image = await downloadImage(from: coverURL) else { return nil }
+        return (image, coverURL)
     }
 
-    private static func itunesArtwork(for track: Track) async -> UIImage? {
+    private static func itunesArtwork(for track: Track) async -> (image: UIImage, url: String)? {
         let display = cleanedDisplayTrack(track)
         guard hasKnownArtist(display.artist) else { return nil }
         let term = "\(display.artist) \(display.title)".trimmingCharacters(in: .whitespaces)
         guard let result = await searchITunes(term: term, artist: display.artist, title: display.title),
-              let artworkURL = result.coverURL else { return nil }
-        return await downloadImage(from: artworkURL)
+              let artworkURL = result.coverURL,
+              let image = await downloadImage(from: artworkURL) else { return nil }
+        return (image, artworkURL)
     }
 
-    private static func musicBrainzArtwork(for track: Track) async -> UIImage? {
+    private static func musicBrainzArtwork(for track: Track) async -> (image: UIImage, url: String)? {
         let display = cleanedDisplayTrack(track)
         let title = display.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = display.artist.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1769,7 +1916,7 @@ final class MusicStore {
                   matchScore(title, releaseGroup.title) >= 0.8,
                   artistMatches else { continue }
             let coverURL = "https://coverartarchive.org/release-group/\(releaseGroup.id)/front-500"
-            if let image = await downloadImage(from: coverURL) { return image }
+            if let image = await downloadImage(from: coverURL) { return (image, coverURL) }
         }
         return nil
     }

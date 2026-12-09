@@ -69,7 +69,7 @@ final class MusicStore {
         "llama-3.1-8b-instant"
     ]
     static var groqModel: String {
-        UserDefaults.standard.string(forKey: groqModelKey) ?? "llama-3.3-70b-versatile"
+        UserDefaults.standard.string(forKey: groqModelKey) ?? "openai/gpt-oss-120b"
     }
     static func setGroqModel(_ model: String) {
         UserDefaults.standard.set(model, forKey: groqModelKey)

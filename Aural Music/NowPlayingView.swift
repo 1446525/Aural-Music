@@ -8,6 +8,7 @@ struct NowPlayingView: View {
     @State private var scrubValue: Double?
     @State private var showLyrics = false
     @State private var isShowingQueue = false
+    @State private var isKaraokePresented = false
     @State private var artistSheet: ArtistName?
     @Namespace private var lyricsNamespace
 
@@ -93,6 +94,9 @@ struct NowPlayingView: View {
         }
         .sheet(isPresented: $isShowingQueue) {
             QueueView(store: store)
+        }
+        .fullScreenCover(isPresented: $isKaraokePresented) {
+            KaraokeView(store: store, track: track)
         }
         .sheet(item: $artistSheet) { artist in
             NavigationStack {
@@ -410,6 +414,22 @@ struct NowPlayingView: View {
             )
         }
         .shadow(color: .black.opacity(0.25), radius: 30, y: 18)
+        .overlay(alignment: .topTrailing) {
+            if store.lyrics != nil {
+                Button {
+                    isKaraokePresented = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 32, height: 32)
+                        .background(.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open karaoke")
+                .padding(10)
+            }
+        }
     }
 
     private func singleLineLyrics(_ lines: [LyricLine]) -> some View {

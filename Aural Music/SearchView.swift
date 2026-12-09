@@ -131,7 +131,7 @@ struct SearchView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(AuralPalette.muted)
                 } else if store.webSearchFailed {
-                    Text("The open Piped instance didn't answer. Try again in a moment.")
+                    Text("The YouTube search didn't answer. Try again in a moment.")
                         .font(.system(size: 13))
                         .foregroundStyle(AuralPalette.muted)
                 } else {

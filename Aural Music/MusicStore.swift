@@ -1412,35 +1412,99 @@ final class MusicStore {
         Task { await loadArtwork(for: track) }
     }
 
-    private static let pipedBase = "https://pipedapi.kavin.rocks"
+    // Public YouTube front-ends, tried in order. The first that answers is remembered.
+    private static let instanceList = [
+        "https://yt.chocolatemoo53.com",
+        "https://invidious.nerdvpn.de",
+        "https://inv.nadeko.net",
+        "https://pipedapi.kavin.rocks"
+    ]
+    private static let instanceKey = "aural.ytInstance"
+    private static var cachedInstance: String?
+    private static var cachedInstanceDate: Date?
 
-    private struct PipedSearchResponse: Decodable {
-        let items: [Item]
+    private static var preferredInstance: String {
+        UserDefaults.standard.string(forKey: instanceKey) ?? instanceList[0]
+    }
 
-        struct Item: Decodable {
+    private static func workingInstance() async -> String? {
+        if let cachedInstance,
+           let cachedInstanceDate,
+           Date().timeIntervalSince(cachedInstanceDate) < 300 {
+            return cachedInstance
+        }
+        let preferred = preferredInstance
+        let ordered = [preferred] + instanceList.filter { $0 != preferred }
+        for base in ordered {
+            if await instanceAnswers(base) {
+                cachedInstance = base
+                cachedInstanceDate = Date()
+                UserDefaults.standard.set(base, forKey: instanceKey)
+                return base
+            }
+        }
+        cachedInstance = nil
+        cachedInstanceDate = nil
+        return nil
+    }
+
+    private static func instanceAnswers(_ base: String) async -> Bool {
+        guard let url = URL(string: "\(base)/api/v1/search?q=a&type=video") else { return false }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+        return (response as? HTTPURLResponse)?.statusCode == 200
+    }
+
+    private struct RemoteSearchItem: Decodable {
+        struct Thumbnail: Decodable {
             let url: String
-            let title: String
-            let uploaderName: String?
-            let duration: Int?
-            let thumbnail: String?
-            let type: String?
+            let width: Int?
+        }
+
+        let type: String?
+        let videoId: String?
+        let title: String
+        let author: String?
+        let lengthSeconds: Int?
+        let videoThumbnails: [Thumbnail]?
+    }
+
+    // Some instances send numbers as strings and others as numbers.
+    private struct FlexibleText: Decodable {
+        let value: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let string = try? container.decode(String.self) {
+                value = string
+            } else if let number = try? container.decode(Int.self) {
+                value = String(number)
+            } else {
+                value = ""
+            }
         }
     }
 
-    private struct PipedStreamsResponse: Decodable {
-        struct Stream: Decodable {
-            let url: String
-            let bitrate: Int?
-            let mimeType: String?
+    private struct RemoteVideo: Decodable {
+        struct Format: Decodable {
+            let url: String?
+            let type: String?
+            let itag: FlexibleText?
+            let bitrate: FlexibleText?
         }
-        let audioStreams: [Stream]
+
+        let adaptiveFormats: [Format]?
+        let formatStreams: [Format]?
     }
 
     private static func pipedSearch(_ query: String) async -> [WebResult]? {
-        var components = URLComponents(string: "\(pipedBase)/search")!
+        guard let base = await workingInstance() else { return nil }
+        var components = URLComponents(string: "\(base)/api/v1/search")!
         components.queryItems = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "filter", value: "music_songs")
+            URLQueryItem(name: "type", value: "video")
         ]
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url)
@@ -1449,35 +1513,35 @@ final class MusicStore {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-            let decoded = try JSONDecoder().decode(PipedSearchResponse.self, from: data)
+            let items = try JSONDecoder().decode([RemoteSearchItem].self, from: data)
             var seen: Set<String> = []
-            return decoded.items.compactMap { item -> WebResult? in
-                guard item.type == nil || item.type == "stream" else { return nil }
-                guard let videoID = Self.videoID(fromPath: item.url), seen.insert(videoID).inserted else { return nil }
+            let mapped = items.compactMap { item -> WebResult? in
+                guard item.type == nil || item.type == "video" else { return nil }
+                guard let videoId = item.videoId, seen.insert(videoId).inserted else { return nil }
+                let thumbnail = item.videoThumbnails?
+                    .sorted { ($0.width ?? 0) > ($1.width ?? 0) }
+                    .first?.url
                 return WebResult(
-                    videoID: videoID,
+                    videoID: videoId,
                     title: item.title,
-                    artist: item.uploaderName ?? "YouTube",
-                    duration: item.duration ?? 0,
-                    thumbnailURL: item.thumbnail.flatMap { URL(string: $0) }
+                    artist: item.author ?? "YouTube",
+                    duration: item.lengthSeconds ?? 0,
+                    thumbnailURL: thumbnail.flatMap { URL(string: $0) }
                 )
             }
+            if mapped.isEmpty { return nil }
+            UserDefaults.standard.set(base, forKey: instanceKey)
+            return mapped
         } catch {
             return nil
         }
     }
 
-    private static func videoID(fromPath path: String) -> String? {
-        guard let range = path.range(of: "v=") else {
-            return path.split(separator: "/").last.map(String.init)
-        }
-        let value = path[range.upperBound...]
-        guard let end = value.firstIndex(of: "&") else { return String(value) }
-        return String(value[..<end])
-    }
-
     private static func pipedAudioURL(videoID: String) async throws -> URL {
-        guard let url = URL(string: "\(pipedBase)/streams/\(videoID)") else {
+        guard let base = await workingInstance() else {
+            throw LibraryFetchError.http(0)
+        }
+        guard let url = URL(string: "\(base)/api/v1/videos/\(videoID)") else {
             throw LibraryFetchError.http(0)
         }
         var request = URLRequest(url: url)
@@ -1487,10 +1551,21 @@ final class MusicStore {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        let decoded = try JSONDecoder().decode(PipedStreamsResponse.self, from: data)
-        let m4a = decoded.audioStreams.filter { ($0.mimeType ?? "").contains("mp4") }
-        let best = m4a.max { ($0.bitrate ?? 0) < ($1.bitrate ?? 0) } ?? decoded.audioStreams.first
-        guard let best, let streamURL = URL(string: best.url) else {
+        let decoded = try JSONDecoder().decode(RemoteVideo.self, from: data)
+        let formats = (decoded.adaptiveFormats ?? []) + (decoded.formatStreams ?? [])
+        // AVPlayer can only play AAC/MP4 audio, so those formats come first.
+        let playable = formats.filter { format in
+            let kind = format.type ?? ""
+            let tag = format.itag?.value ?? ""
+            return kind.contains("audio/mp4") || tag == "140" || tag == "139"
+        }
+        let sorted = playable.sorted {
+            (Int($0.bitrate?.value ?? "") ?? 0) > (Int($1.bitrate?.value ?? "") ?? 0)
+        }
+        guard let best = sorted.first ?? formats.first(where: { ($0.type ?? "").contains("audio/mp4") }),
+              let value = best.url,
+              let streamURL = URL(string: value)
+        else {
             throw LibraryFetchError.http(404)
         }
         return streamURL
@@ -1752,7 +1827,7 @@ final class MusicStore {
             updateNowPlayingInfo()
         } catch {
             guard currentTrack?.id == track.id else { return }
-            errorMessage = "That song can't be played from the open Piped instance right now. Try another result."
+            errorMessage = "That song can't be played right now. Try another result."
         }
     }
 

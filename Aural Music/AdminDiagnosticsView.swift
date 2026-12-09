@@ -78,7 +78,7 @@ private struct AdminDiagnosticsDashboard: View {
                 Text("Key status only confirms that a key is available locally; it does not test provider reachability.")
             }
 
-            Section("Actions") {
+            Section {
                 Button {
                     guard !isRerunning else { return }
                     isRerunning = true
@@ -99,6 +99,8 @@ private struct AdminDiagnosticsDashboard: View {
                     isConfirmingClear = true
                 }
                 .disabled(store.aiDiagnostics.isEmpty)
+            } header: {
+                Text("Actions")
             } footer: {
                 Text("Re-identifying sends filenames and lookup hints to configured providers and may use API quota.")
             }

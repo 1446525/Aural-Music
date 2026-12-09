@@ -165,7 +165,7 @@ final class MusicStore {
         var errorDescription: String? {
             switch self {
             case .http(let code):
-                return "GitHub couldn't list your music folder (HTTP \(code)). Check that the token has read access to the \(MusicStore.repoName) repo."
+                return "GitHub couldn't list your music folder (HTTP \(code)). Check that the token has read access to the Aural-Music repo."
             }
         }
     }

@@ -8,6 +8,7 @@ struct LibraryView: View {
     @State private var deletingPlaylistID: Playlist.ID?
     @State private var draftName = ""
     @State private var isShowingAISettings = false
+    @State private var isImportingPlaylist = false
 
     var body: some View {
         ScrollView {
@@ -41,9 +42,18 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("AI rename settings")
                     if store.isConnected {
-                        Button {
-                            draftName = ""
-                            isCreatingPlaylist = true
+                        Menu {
+                            Button {
+                                draftName = ""
+                                isCreatingPlaylist = true
+                            } label: {
+                                Label("New playlist", systemImage: "plus")
+                            }
+                            Button {
+                                isImportingPlaylist = true
+                            } label: {
+                                Label("Import playlist", systemImage: "square.and.arrow.down")
+                            }
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 17, weight: .semibold))
@@ -51,8 +61,7 @@ struct LibraryView: View {
                                 .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Create a playlist")
+                        .accessibilityLabel("Playlist options")
                     }
                 }
                 .padding(.top, 6)
@@ -111,6 +120,9 @@ struct LibraryView: View {
                 draftName = ""
             }
             Button("Cancel", role: .cancel) { draftName = "" }
+        }
+        .sheet(isPresented: $isImportingPlaylist) {
+            ImportPlaylistView(store: store)
         }
         .alert("Rename playlist", isPresented: Binding(
             get: { renamingPlaylistID != nil },

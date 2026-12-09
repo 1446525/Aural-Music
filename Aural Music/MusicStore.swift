@@ -187,6 +187,10 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Playlist].self, from: data) {
             playlists = saved
         }
+        if let data = UserDefaults.standard.data(forKey: Self.pipedTracksKey),
+           let saved = try? JSONDecoder().decode([Track].self, from: data) {
+            pipedTracks = saved
+        }
 
         if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
@@ -1818,7 +1822,118 @@ final class MusicStore {
     func songs(in playlist: Playlist) -> [Track] {
         playlist.trackIDs.compactMap { trackID in
             tracks.first { $0.id == trackID }
+                ?? pipedTracks.first { $0.id == trackID }
         }
+    }
+
+    // MARK: Imported (YouTube) playlist tracks
+
+    private static let pipedTracksKey = "aural.pipedTracks"
+
+    var pipedTracks: [Track] = []
+
+    func registerPipedTracks(_ newTracks: [Track]) {
+        let known = Set(pipedTracks.map(\.id))
+        let additions = newTracks.filter { !known.contains($0.id) }
+        guard !additions.isEmpty else { return }
+        pipedTracks.append(contentsOf: additions)
+        if pipedTracks.count > 500 {
+            pipedTracks = Array(pipedTracks.suffix(500))
+        }
+        persistPipedTracks()
+    }
+
+    private func persistPipedTracks() {
+        guard let data = try? JSONEncoder().encode(pipedTracks) else { return }
+        UserDefaults.standard.set(data, forKey: Self.pipedTracksKey)
+    }
+
+    // MARK: Playlist import
+
+    var isImportingPlaylist = false
+    var importProgress: Double = 0
+    var lastImportedPlaylist: Playlist?
+    var lastImportedCount = 0
+
+    static func playlistID(fromLink link: String) -> String? {
+        guard let listRange = link.range(of: "list=") else { return nil }
+        var id = String(link[listRange.upperBound...])
+        let allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        if let end = id.firstIndex(where: { !allowed.contains($0) }) {
+            id = String(id[..<end])
+        }
+        return id.isEmpty ? nil : id
+    }
+
+    private static func pipedPlaylist(id: String) async -> (title: String, videos: [WebResult])? {
+        guard let base = await workingInstance(),
+              let url = URL(string: "\(base)/api/v1/playlists/\(id)")
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 25
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let title = (json["title"] as? String) ?? "Imported playlist"
+        let videos = (json["videos"] as? [[String: Any]]) ?? []
+        let results = videos.compactMap { video -> WebResult? in
+            guard let videoID = video["videoId"] as? String, !videoID.isEmpty else { return nil }
+            let videoTitle = (video["title"] as? String) ?? ""
+            guard !videoTitle.isEmpty else { return nil }
+            let author = (video["author"] as? String) ?? "Unknown artist"
+            let duration = (video["lengthSeconds"] as? Int)
+                ?? Int(video["lengthSeconds"] as? String ?? "") ?? 0
+            var thumbnail: URL?
+            if let thumbnails = video["videoThumbnails"] as? [[String: Any]] {
+                thumbnail = thumbnails.compactMap { ($0["url"] as? String) }.first.flatMap(URL.init(string:))
+            }
+            return WebResult(videoID: videoID, title: videoTitle, artist: author, duration: duration, thumbnailURL: thumbnail)
+        }
+        return (title, results)
+    }
+
+    func importPlaylist(fromLink link: String) async {
+        guard !isImportingPlaylist else { return }
+        guard let playlistID = Self.playlistID(fromLink: link.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            errorMessage = "That doesn't look like a YouTube playlist link."
+            return
+        }
+        guard isCurrentlyReachable else {
+            connectivityIssue = true
+            return
+        }
+        isImportingPlaylist = true
+        importProgress = 0
+        defer { isImportingPlaylist = false }
+
+        guard let playlist = await Self.pipedPlaylist(id: playlistID) else {
+            errorMessage = "The playlist couldn't be read. Check the link and try again."
+            return
+        }
+        guard !playlist.videos.isEmpty else {
+            errorMessage = "That playlist has no songs to import."
+            return
+        }
+
+        let created = createPlaylist(named: playlist.title)
+        let total = Double(playlist.videos.count)
+        var added = 0
+        for (index, video) in playlist.videos.enumerated() {
+            let track = Track(id: "piped:\(video.videoID)", title: video.title, artist: video.artist)
+            registerPipedTracks([track])
+            if let thumbnail = video.thumbnailURL {
+                webArtworkURLs[track.id] = thumbnail
+            }
+            add(track, toPlaylist: created.id)
+            added += 1
+            importProgress = 0.05 + Double(index + 1) / total * 0.95
+        }
+        persistWebArtwork()
+        lastImportedPlaylist = created
+        lastImportedCount = added
+        importProgress = 1
     }
 
     func add(_ track: Track, toPlaylist id: Playlist.ID) {

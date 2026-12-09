@@ -76,6 +76,11 @@ struct NowPlayingView: View {
                     secondaryControls
                         .padding(.horizontal, 24)
                         .padding(.top, 6)
+
+                    if store.isRadioOn {
+                        radioBadge
+                            .padding(.top, 6)
+                    }
                 }
                 .padding(.bottom, 18)
             }
@@ -328,6 +333,31 @@ struct NowPlayingView: View {
                 )
                 .transition(.opacity)
         }
+    }
+
+    private var radioBadge: some View {
+        Button {
+            store.stopRadio()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AuralPalette.coral)
+                Text("Radio")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("Stop")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AuralPalette.coral)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.white.opacity(0.08), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Radio is on. Stop the radio.")
     }
 
     private var scrubber: some View {

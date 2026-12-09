@@ -431,6 +431,11 @@ struct SongRow: View {
                 } label: {
                     Label("Add to queue", systemImage: "text.badge.plus")
                 }
+                Button {
+                    store.startRadio(for: track)
+                } label: {
+                    Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
+                }
                 Menu {
                     if store.playlists.isEmpty {
                         Text("No playlists yet")

@@ -2803,6 +2803,8 @@ final class MusicStore {
     private var shuffleBaseQueue: [Track]?
 
     func play(_ track: Track, from list: [Track]) {
+        isRadioOn = false
+        radioSeedTrack = nil
         let source = list.isEmpty ? [track] : list
         guard source.contains(where: { $0.id == track.id }) else { return }
         if isShuffled {
@@ -2815,6 +2817,93 @@ final class MusicStore {
             queueIndex = source.firstIndex(where: { $0.id == track.id })
         }
         startCurrentTrack()
+    }
+
+    // MARK: Radio
+
+    var isRadioOn = false
+    var radioSeedTrack: Track?
+    private var isExtendingRadio = false
+    private var radioSeenVideoIDs: Set<String> = []
+
+    func startRadio(for track: Track) {
+        play(track, from: [track])
+        radioSeedTrack = track
+        radioSeenVideoIDs = []
+        isRadioOn = true
+        Task { await extendRadio() }
+    }
+
+    func stopRadio() {
+        isRadioOn = false
+        radioSeedTrack = nil
+    }
+
+    private func extendRadio() async {
+        guard isRadioOn, !isExtendingRadio, let seed = radioSeedTrack else { return }
+        isExtendingRadio = true
+        defer { isExtendingRadio = false }
+        guard isCurrentlyReachable else { return }
+
+        let display = Self.cleanedDisplayTrack(seed)
+        let queries = [
+            "\(display.artist) \(display.title) radio",
+            "songs similar to \(display.title) \(display.artist)",
+            display.artist
+        ]
+        var results: [WebResult] = []
+        var candidates: [DiscoveryEngine.CandidateInput] = []
+        var seen = radioSeenVideoIDs
+        for query in queries {
+            guard let found = await Self.pipedSearch(query) else { continue }
+            for result in found.prefix(8) {
+                guard result.duration == 0 || (result.duration >= 45 && result.duration <= 900) else { continue }
+                guard seen.insert(result.videoID).inserted else { continue }
+                results.append(result)
+                candidates.append(DiscoveryEngine.CandidateInput(
+                    videoID: result.videoID,
+                    title: result.title,
+                    artist: result.artist,
+                    duration: result.duration,
+                    popularity: 0.5
+                ))
+            }
+            if candidates.count >= 15 { break }
+        }
+        guard !candidates.isEmpty else { return }
+
+        let seeds = ["radio seeded from \(display.title) — \(display.artist)"]
+            + tasteSeeds().prefix(4)
+        if let ranked = await discovery.rerank(candidates: candidates, seeds: seeds) {
+            let scores = Dictionary(uniqueKeysWithValues: ranked.map { ($0.videoID, $0.score) })
+            results.sort { (scores[$0.videoID] ?? 0) > (scores[$1.videoID] ?? 0) }
+        }
+
+        let queueIDs = Set(queue.map(\.id))
+        var added = 0
+        for result in results {
+            guard added < 6 else { break }
+            let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+            guard track.id != currentTrack?.id, !queueIDs.contains(track.id) else { continue }
+            registerPipedTracks([track])
+            if let thumbnail = result.thumbnailURL {
+                webArtworkURLs[track.id] = thumbnail
+            }
+            radioSeenVideoIDs.insert(result.videoID)
+            addToQueue(track)
+            added += 1
+        }
+        if added > 0 {
+            persistWebArtwork()
+        }
+    }
+
+    private func maintainRadio() {
+        guard isRadioOn, !isExtendingRadio else { return }
+        let upcoming = queueIndex.map { max(queue.count - $0 - 1, 0) } ?? 0
+        if upcoming <= 2 {
+            Task { await extendRadio() }
+        }
     }
 
     func toggleShuffle() {
@@ -3483,6 +3572,7 @@ final class MusicStore {
         playbackAnchorDate = Date()
         recordListenedTime(currentTime)
         updateNowPlayingInfo()
+        maintainRadio()
         if let track = currentTrack {
             loadLyricsIfNeeded(for: track, duration: item.duration.seconds)
         }

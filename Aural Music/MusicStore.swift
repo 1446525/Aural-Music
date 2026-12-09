@@ -2834,6 +2834,7 @@ final class MusicStore {
     func play(_ track: Track, from list: [Track]) {
         isRadioOn = false
         radioSeedTrack = nil
+        clearPreloadedNext()
         let source = list.isEmpty ? [track] : list
         guard source.contains(where: { $0.id == track.id }) else { return }
         if isShuffled {
@@ -2937,6 +2938,7 @@ final class MusicStore {
 
     func toggleShuffle() {
         isShuffled.toggle()
+        clearPreloadedNext()
         guard let current = currentTrack else { return }
         if isShuffled {
             shuffleBaseQueue = queue
@@ -3150,7 +3152,7 @@ final class MusicStore {
         return size > 0 ? size : nil
     }
 
-    private func startCurrentTrack() {
+    private func startCurrentTrack(withPreloaded item: AVPlayerItem? = nil) {
         guard let track = currentTrack else { return }
         recordListen(track)
         lastPlayedTime = 0
@@ -3159,7 +3161,14 @@ final class MusicStore {
         if Self.pipedVideoID(for: track) == nil {
             isVideoMode = false
         }
-        loadCurrentSource()
+        if let item {
+            setUpAudioSession()
+            setUpRemoteCommands()
+            player.replaceCurrentItem(with: item)
+            player.play()
+        } else {
+            loadCurrentSource()
+        }
         updateNowPlayingInfo()
     }
 
@@ -3235,6 +3244,7 @@ final class MusicStore {
             return
         }
         guard enabled != isVideoMode else { return }
+        clearPreloadedNext()
         let resumeSeconds = player.currentTime().seconds
         isVideoMode = enabled
         isVideoLoading = enabled
@@ -3270,8 +3280,7 @@ final class MusicStore {
         guard let queueIndex else { return }
         discovery.recordFeedback(.skip)
         if queueIndex + 1 < queue.count {
-            self.queueIndex = queueIndex + 1
-            startCurrentTrack()
+            advanceTo(index: queueIndex + 1)
         } else if repeatMode == .all, !queue.isEmpty {
             if isShuffled, let current = currentTrack, queue.count > 1 {
                 queue = [current] + queue.filter { $0.id != current.id }.shuffled()
@@ -3283,6 +3292,79 @@ final class MusicStore {
         } else {
             errorMessage = "There isn't another track in this queue yet."
         }
+    }
+
+    private func advanceTo(index: Int) {
+        let next = queue.indices.contains(index) ? queue[index] : nil
+        let preloaded = preloadedNext
+        preloadedNext = nil
+        queueIndex = index
+        if let next, let preloaded, preloaded.trackID == next.id {
+            startCurrentTrack(withPreloaded: preloaded.item)
+        } else {
+            startCurrentTrack()
+        }
+    }
+
+    // MARK: Gapless preload
+
+    private struct PreloadedTrack {
+        let trackID: String
+        let item: AVPlayerItem
+    }
+
+    private var preloadedNext: PreloadedTrack?
+    private var isPreloadingNext = false
+
+    private func clearPreloadedNext() {
+        preloadedNext = nil
+    }
+
+    private func maintainGaplessPreload() {
+        guard trackDuration > 0 else { return }
+        let remaining = trackDuration - progress * trackDuration
+        guard remaining < 10, remaining > 0 else { return }
+        Task { await preloadNextTrack() }
+    }
+
+    private func preloadNextTrack() async {
+        guard preloadedNext == nil, !isPreloadingNext, let next = nextUpcomingTrack() else { return }
+        isPreloadingNext = true
+        defer { isPreloadingNext = false }
+        let item = await makePlayerItem(for: next)
+        guard let item else { return }
+        guard nextUpcomingTrack()?.id == next.id else { return }
+        preloadedNext = PreloadedTrack(trackID: next.id, item: item)
+    }
+
+    private func nextUpcomingTrack() -> Track? {
+        guard let queueIndex else { return nil }
+        if queueIndex + 1 < queue.count {
+            return queue[queueIndex + 1]
+        }
+        if repeatMode == .all, !queue.isEmpty, !isShuffled {
+            return queue.first
+        }
+        return nil
+    }
+
+    private func makePlayerItem(for track: Track) async -> AVPlayerItem? {
+        if let local = localURL(for: track) {
+            return AVPlayerItem(url: local)
+        }
+        if let videoID = Self.pipedVideoID(for: track) {
+            do {
+                let url = isVideoMode
+                    ? try await Self.pipedVideoStreamURL(videoID: videoID)
+                    : try await Self.pipedAudioURL(videoID: videoID)
+                return AVPlayerItem(url: url)
+            } catch {
+                return nil
+            }
+        }
+        let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
+        _ = try? await asset.load(.isPlayable)
+        return AVPlayerItem(asset: asset)
     }
 
     func skipToPrevious() {
@@ -3657,6 +3739,7 @@ final class MusicStore {
         recordListenedTime(currentTime)
         updateNowPlayingInfo()
         maintainRadio()
+        maintainGaplessPreload()
         if let track = currentTrack {
             loadLyricsIfNeeded(for: track, duration: item.duration.seconds)
         }
@@ -3671,8 +3754,7 @@ final class MusicStore {
             player.play()
             updateNowPlayingInfo()
         } else if queueIndex + 1 < queue.count {
-            self.queueIndex = queueIndex + 1
-            startCurrentTrack()
+            advanceTo(index: queueIndex + 1)
         } else if repeatMode == .all, !queue.isEmpty {
             if isShuffled, let current = currentTrack, queue.count > 1 {
                 queue = [current] + queue.filter { $0.id != current.id }.shuffled()

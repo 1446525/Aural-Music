@@ -42,8 +42,21 @@ final class MusicStore {
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
     private static let groqKey = "GROQ_API_KEY"
-    private static let groqModel = "llama-3.3-70b-versatile"
-    private static let aiTitlesKey = "aural.aiTitles.v4"
+    private static let groqModelKey = "aural.groqModel"
+    static let availableGroqModels = [
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.1-8b-instant"
+    ]
+    static var groqModel: String {
+        UserDefaults.standard.string(forKey: groqModelKey) ?? "llama-3.3-70b-versatile"
+    }
+    static func setGroqModel(_ model: String) {
+        UserDefaults.standard.set(model, forKey: groqModelKey)
+    }
+    private static let aiTitlesKey = "aural.aiTitles.v5"
+    private static let manualTitlesKey = "aural.manualTitles"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
@@ -217,6 +230,13 @@ final class MusicStore {
     private struct CachedTitle: Codable {
         let artist: String
         let title: String
+        let coverURL: String?
+
+        init(artist: String, title: String, coverURL: String? = nil) {
+            self.artist = artist
+            self.title = title
+            self.coverURL = coverURL
+        }
     }
 
     private struct GroqChatResponse: Decodable {
@@ -232,12 +252,6 @@ final class MusicStore {
         let results: [Entry]
     }
 
-    private static func needsAiCleanup(_ track: Track) -> Bool {
-        if track.artist == "Unknown artist" { return true }
-        return track.id.contains("_")
-            || track.title.rangeOfCharacter(from: CharacterSet(charactersIn: "[]()")) != nil
-    }
-
     private static func cachedAiTitles() -> [String: CachedTitle] {
         guard let data = UserDefaults.standard.data(forKey: aiTitlesKey),
               let cached = try? JSONDecoder().decode([String: CachedTitle].self, from: data)
@@ -247,13 +261,16 @@ final class MusicStore {
 
     private static func cleanedTracks(_ tracks: [Track]) async -> [Track] {
         var cache = cachedAiTitles()
+        // Every song goes through the pipeline once; the cache means each one
+        // only ever costs a single Groq request.
         let pending = tracks
-            .filter { needsAiCleanup($0) && cache[$0.id] == nil }
+            .filter { cache[$0.id] == nil }
             .map { $0.id }
         let apiKey = ApiKeyManager.shared.get(key: groqKey) ?? ""
 
-        // Works through the whole library in batches instead of stopping at 20 files.
-        for batch in chunked(pending, size: 30) {
+        // Batches of 50 keep the number of API calls, and with them the token
+        // usage, down.
+        for batch in chunked(pending, size: 50) {
             // Resolve what the Geometry Dash / Newgrounds data says first, and
             // hand it to the model so it answers from real information.
             let hints = await gdHints(for: batch)
@@ -281,16 +298,81 @@ final class MusicStore {
             // Check every guess against real song databases so the saved
             // artist and title are the correct ones, not just a model's guess.
             let verified = await verifiedResults(results)
-            for (file, cleaned) in verified { cache[file] = cleaned }
+            for (file, cleaned) in verified {
+                // A GD / Newgrounds lookup is exact — never let a database
+                // match from the regular stores override it.
+                cache[file] = hints[file]?.title ?? cleaned
+            }
             if let data = try? JSONEncoder().encode(cache) {
                 UserDefaults.standard.set(data, forKey: aiTitlesKey)
             }
         }
 
+        let manual = manualTitles()
         return tracks.map { track in
+            // A manual rename always wins over the AI's answer.
+            if let override = manual[track.id] {
+                return Track(id: track.id, title: override.title, artist: override.artist)
+            }
             guard let cleaned = cache[track.id] else { return track }
             return Track(id: track.id, title: cleaned.title, artist: cleaned.artist)
         }
+    }
+
+    // MARK: Manual song names
+
+    private static func manualTitles() -> [String: CachedTitle] {
+        guard let data = UserDefaults.standard.data(forKey: manualTitlesKey),
+              let saved = try? JSONDecoder().decode([String: CachedTitle].self, from: data)
+        else { return [:] }
+        return saved
+    }
+
+    private static func persistManualTitles(_ titles: [String: CachedTitle]) {
+        guard let data = try? JSONEncoder().encode(titles) else { return }
+        UserDefaults.standard.set(data, forKey: manualTitlesKey)
+    }
+
+    /// The song's manually set name, when the user has overridden the AI's.
+    func manualRename(for track: Track) -> (artist: String, title: String)? {
+        guard let saved = Self.manualTitles()[track.id] else { return nil }
+        return (saved.artist, saved.title)
+    }
+
+    func setManualTitle(_ title: String, artist: String, for track: Track) {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        var saved = Self.manualTitles()
+        if cleanedTitle.isEmpty || cleanedArtist.isEmpty {
+            saved.removeValue(forKey: track.id)
+        } else {
+            saved[track.id] = CachedTitle(artist: cleanedArtist, title: cleanedTitle)
+            applyRenamedTrack(track, artist: cleanedArtist, title: cleanedTitle)
+        }
+        Self.persistManualTitles(saved)
+    }
+
+    private func applyRenamedTrack(_ track: Track, artist: String, title: String) {
+        let renamed = Track(id: track.id, title: title, artist: artist)
+        if let index = tracks.firstIndex(where: { $0.id == track.id }) { tracks[index] = renamed }
+        if let index = favorites.firstIndex(where: { $0.id == track.id }) {
+            favorites[index] = renamed
+            persistFavorites()
+        }
+        if let index = recentTracks.firstIndex(where: { $0.id == track.id }) {
+            recentTracks[index] = renamed
+            persistRecents()
+        }
+        if let index = queue.firstIndex(where: { $0.id == track.id }) {
+            queue[index] = renamed
+            updateNowPlayingInfo()
+        }
+    }
+
+    /// Throws away every saved AI name so the next connect asks Groq again.
+    func rerunAiRename() async {
+        UserDefaults.standard.removeObject(forKey: Self.aiTitlesKey)
+        await refreshLibrary()
     }
 
     private static func chunked<T>(_ items: [T], size: Int) -> [[T]] {
@@ -317,7 +399,7 @@ final class MusicStore {
         Where a lookup is given, it comes from the Geometry Dash / Newgrounds song databases and is authoritative: use its artist and title as the answer exactly, only fixing trivial formatting. Where no lookup is given, fall back to your own knowledge of the song.
         """
         let prompt = """
-        These are music file names. Most of them are songs used in Geometry Dash levels or uploaded to the Newgrounds Audio Portal — electronic, EDM, dubstep, chiptune and "NONG" songs by artists like Bossfight, KzX, Waterflame, Boom Kitty, Dimrain47, Creo, F-777, Camellia, Teminite, MDK, Panda Eyes, TMM43, Laszlo, XPrior, SplinterGate and Splinter17. For each one, identify the real artist and song title. Look at everything in the name: a leading number is a Newgrounds song ID and can be ignored, underscores are spaces, the artist often comes first, and separators like "-" or "___" divide artist from title. Ignore website names, "mp3", quality tags like 320kbps or vbr, uploader tags like "Bass Boosted", and bracketed extras like (Official Video). If you are not confident of the real song, set both artist and title to "unknown" rather than guessing wildly. Reply with JSON only, one entry per input, keeping "file" exactly as given:
+        These are music file names. Most of them are songs used in Geometry Dash levels or uploaded to the Newgrounds Audio Portal — electronic, EDM, dubstep, chiptune and "NONG" songs by artists like Bossfight, KzX, Waterflame, Boom Kitty, Dimrain47, Creo, F-777, Camellia, Teminite, MDK, Panda Eyes, TMM43, Laszlo, XPrior, SplinterGate and Splinter17. For each one, identify the real artist and song title. Look at everything in the name: a leading number is a Newgrounds song ID and can be ignored, underscores are spaces, the artist often comes first, and separators like "-" or "___" divide artist from title. File names already in "Artist - Title" form are usually correct: keep them unless you are confident of the official name. Ignore website names, "mp3", quality tags like 320kbps or vbr, uploader tags like "Bass Boosted", and bracketed extras like (Official Video). If you are not confident of the real song, set both artist and title to "unknown" rather than guessing wildly. Reply with JSON only, one entry per input, keeping "file" exactly as given:
         {"results":[{"file":"<original file name>","artist":"<artist>","title":"<song title>"}]}
 
         \(fileNames)\(hintSection)
@@ -353,11 +435,12 @@ final class MusicStore {
         }
     }
 
-    // MARK: Song database lookup (LRCLIB and iTunes)
+    // MARK: Song database lookup (LRCLIB, Deezer and iTunes)
 
     private struct DatabaseMatch: Decodable {
         let trackName: String?
         let artistName: String?
+        let artworkUrl100: String?
     }
 
     /// Confirms guesses against LRCLIB and the iTunes Search API, so the
@@ -538,6 +621,7 @@ final class MusicStore {
         guard !term.isEmpty else { return nil }
         // LRCLIB first: it has no tight rate limit and covers niche music well.
         if let hit = await searchLRCLIB(term: term, artist: artist, title: title) { return hit }
+        if let hit = await searchDeezer(term: term, artist: artist, title: title) { return hit }
         if let hit = await searchITunes(term: term, artist: artist, title: title) { return hit }
         return nil
     }
@@ -545,16 +629,52 @@ final class MusicStore {
     private static func searchLRCLIB(term: String, artist: String, title: String) async -> CachedTitle? {
         guard let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)&limit=5") else { return nil }
-        return await matchInDatabase(url: url, serviceName: "lrclib", artist: artist, title: title)
+        return await matchInDatabase(url: url, artist: artist, title: title)
     }
 
     private static func searchITunes(term: String, artist: String, title: String) async -> CachedTitle? {
         guard let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&entity=song&limit=5") else { return nil }
-        return await matchInDatabase(url: url, serviceName: "itunes", artist: artist, title: title)
+        return await matchInDatabase(url: url, artist: artist, title: title)
     }
 
-    private static func matchInDatabase(url: URL, serviceName: String, artist: String, title: String) async -> CachedTitle? {
+    /// Deezer is a third verification source, and its results carry album
+    /// cover art for the song.
+    private static func searchDeezer(term: String, artist: String, title: String) async -> CachedTitle? {
+        guard let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://api.deezer.com/search?q=\(encoded)&limit=5") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        struct DeezerResponse: Decodable {
+            struct Entry: Decodable {
+                let title: String?
+                struct Artist: Decodable { let name: String? }
+                struct Album: Decodable { let coverXL: String? }
+                let artist: Artist?
+                let album: Album?
+                enum CodingKeys: String, CodingKey {
+                    case title, artist, album
+                    case coverXL = "cover_xl"
+                }
+            }
+            let data: [Entry]?
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(DeezerResponse.self, from: data)
+        else { return nil }
+        for entry in decoded.data ?? [] {
+            guard let name = entry.title, let foundArtist = entry.artist?.name,
+                  !name.isEmpty, !foundArtist.isEmpty,
+                  matchQuality(foundArtist: foundArtist, foundTitle: name, artist: artist, title: title)
+            else { continue }
+            return CachedTitle(artist: foundArtist, title: name, coverURL: entry.album?.coverXL)
+        }
+        return nil
+    }
+
+    private static func matchInDatabase(url: URL, artist: String, title: String) async -> CachedTitle? {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
@@ -567,14 +687,16 @@ final class MusicStore {
                   !name.isEmpty, !foundArtist.isEmpty,
                   matchQuality(foundArtist: foundArtist, foundTitle: name, artist: artist, title: title)
             else { continue }
-            if serviceName == "itunes" {
-                return CachedTitle(artist: foundArtist, title: name)
+            // iTunes results carry artwork; request it at a larger size.
+            var cover: String?
+            if let artwork = result.artworkUrl100 {
+                cover = artwork.replacingOccurrences(of: "100x100", with: "600x600")
             }
             // LRCLIB entries often have artist fields like "Artist, Another Artist"
             // or "Performing Artist / Composer"; keep the cleanest-looking part.
             let parts = foundArtist.split(whereSeparator: { ",/".contains($0) })
             let chosen = parts.first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? foundArtist
-            return CachedTitle(artist: chosen, title: name)
+            return CachedTitle(artist: chosen, title: name, coverURL: cover)
         }
         return nil
     }
@@ -1109,6 +1231,12 @@ final class MusicStore {
     }
 
     private static func itunesArtwork(for track: Track) async -> UIImage? {
+        // Prefer the cover URL a song lookup already found (Deezer or iTunes),
+        // then fall back to an iTunes search for the display name.
+        if let cached = cachedAiTitles()[track.id]?.coverURL, !cached.isEmpty,
+           let image = await downloadImage(from: cached) {
+            return image
+        }
         let display = cleanedDisplayTrack(track)
         guard let term = "\(display.artist) \(display.title)"
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
@@ -1128,13 +1256,17 @@ final class MusicStore {
                   let decoded = try? JSONDecoder().decode(ITunesResponse.self, from: data),
                   var artworkURL = decoded.results.first?.artworkUrl100 else { return nil }
             artworkURL = artworkURL.replacingOccurrences(of: "100x100", with: "600x600")
-            guard let imageURL = URL(string: artworkURL) else { return nil }
-            let (imageData, imageResponse) = try await URLSession.shared.data(from: imageURL)
-            guard (imageResponse as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            return UIImage(data: imageData)
+            return await downloadImage(from: artworkURL)
         } catch {
             return nil
         }
+    }
+
+    private static func downloadImage(from urlString: String) async -> UIImage? {
+        guard let url = URL(string: urlString) else { return nil }
+        guard let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return UIImage(data: data)
     }
 
     // MARK: Observers

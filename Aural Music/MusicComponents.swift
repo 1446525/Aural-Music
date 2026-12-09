@@ -226,6 +226,10 @@ struct SongRow: View {
     var playlistID: Playlist.ID? = nil
     var onPlay: () -> Void
 
+    @State private var isEditingInfo = false
+    @State private var draftTitle = ""
+    @State private var draftArtist = ""
+
     private var isCurrent: Bool {
         store.currentTrack?.id == track.id
     }
@@ -285,6 +289,18 @@ struct SongRow: View {
                         systemImage: store.isFavorite(track) ? "heart.fill" : "heart"
                     )
                 }
+                Button {
+                    if let manual = store.manualRename(for: track) {
+                        draftTitle = manual.title
+                        draftArtist = manual.artist
+                    } else {
+                        draftTitle = track.title
+                        draftArtist = track.artist
+                    }
+                    isEditingInfo = true
+                } label: {
+                    Label("Edit song info", systemImage: "pencil")
+                }
                 if let playlistID {
                     Divider()
                     Button(role: .destructive) {
@@ -303,6 +319,27 @@ struct SongRow: View {
             .accessibilityLabel("Options for \(track.title)")
         }
         .padding(.vertical, 4)
+        .sheet(isPresented: $isEditingInfo) {
+            NavigationStack {
+                Form {
+                    TextField("Title", text: $draftTitle)
+                    TextField("Artist", text: $draftArtist)
+                    Section {
+                        Button("Save") {
+                            store.setManualTitle(draftTitle, artist: draftArtist, for: track)
+                            isEditingInfo = false
+                        }
+                    } footer: {
+                        Text("Your name always wins over the AI's answer.")
+                    }
+                }
+                .navigationTitle("Edit Song Info")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    Button("Cancel") { isEditingInfo = false }
+                }
+            }
+        }
     }
 }
 

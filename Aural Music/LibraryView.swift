@@ -7,6 +7,7 @@ struct LibraryView: View {
     @State private var renamingPlaylistID: Playlist.ID?
     @State private var deletingPlaylistID: Playlist.ID?
     @State private var draftName = ""
+    @State private var isShowingAISettings = false
 
     var body: some View {
         ScrollView {
@@ -17,6 +18,17 @@ struct LibraryView: View {
                         .tracking(-0.4)
                         .foregroundStyle(.white)
                     Spacer()
+                    Button {
+                        isShowingAISettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("AI rename settings")
                     if store.isConnected {
                         Button {
                             draftName = ""
@@ -117,6 +129,9 @@ struct LibraryView: View {
             Button("Cancel", role: .cancel) { deletingPlaylistID = nil }
         } message: {
             Text("The songs stay in your library.")
+        }
+        .sheet(isPresented: $isShowingAISettings) {
+            AISettingsSheet(store: store)
         }
     }
 
@@ -237,6 +252,63 @@ private enum LibrarySection: String, CaseIterable, Identifiable {
         case .playlists: "Playlists"
         case .songs: "Songs"
         case .favorites: "Favorites"
+        }
+    }
+}
+
+private struct AISettingsSheet: View {
+    let store: MusicStore
+    @State private var model = MusicStore.groqModel
+    @State private var isRerunning = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Groq model") {
+                    Picker("Model", selection: $model) {
+                        ForEach(MusicStore.availableGroqModels, id: \.self) { Text($0) }
+                    }
+                    Text("Bigger models recognize more songs but cost more tokens per request. Smaller ones are cheaper.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Manual names") {
+                    Text("Open the ⋯ menu beside any song and choose Edit song info to override the AI's answer.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Button {
+                        guard !isRerunning else { return }
+                        isRerunning = true
+                        Task {
+                            await store.rerunAiRename()
+                            isRerunning = false
+                            dismiss()
+                        }
+                    } label: {
+                        if isRerunning {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("Re-running…")
+                            }
+                        } else {
+                            Text("Re-run AI rename on every song")
+                        }
+                    }
+                } footer: {
+                    Text("Every song goes through Groq once and the answer is saved, so normal use costs nothing extra. Re-running clears the saved names and asks again, which uses more of your Groq allowance.")
+                }
+            }
+            .navigationTitle("AI Rename")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("Done") { dismiss() }
+            }
+            .onChange(of: model) { _, newValue in
+                MusicStore.setGroqModel(newValue)
+            }
         }
     }
 }

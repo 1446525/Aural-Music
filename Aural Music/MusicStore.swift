@@ -16,6 +16,16 @@ struct Playlist: Codable, Identifiable, Hashable {
     var trackIDs: [Track.ID]
 }
 
+struct WebResult: Identifiable, Hashable {
+    let videoID: String
+    let title: String
+    let artist: String
+    let duration: Int
+    let thumbnailURL: URL?
+
+    var id: String { videoID }
+}
+
 private struct GitHubContent: Decodable {
     let name: String
     let type: String
@@ -314,6 +324,149 @@ final class MusicStore {
         }
     }
 
+    // MARK: Online search (Piped)
+
+    var webResults: [WebResult] = []
+    var isLoadingWebResults = false
+    var webSearchFailed = false
+    private var webSearchTask: Task<Void, Never>?
+    private var webArtworkURLs: [String: URL] = [:]
+
+    func searchWeb(_ term: String) async {
+        let query = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        webSearchTask?.cancel()
+        guard query.count >= 2 else {
+            webResults = []
+            isLoadingWebResults = false
+            webSearchFailed = false
+            return
+        }
+        isLoadingWebResults = true
+        webSearchFailed = false
+        let task = Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await Self.pipedSearch(query)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let results else {
+                    self.webResults = []
+                    self.webSearchFailed = true
+                    self.isLoadingWebResults = false
+                    return
+                }
+                self.webResults = results
+                self.webSearchFailed = false
+                self.isLoadingWebResults = false
+            }
+        }
+        webSearchTask = task
+        await task.value
+    }
+
+    func clearWebResults() {
+        webSearchTask?.cancel()
+        webResults = []
+        isLoadingWebResults = false
+        webSearchFailed = false
+    }
+
+    func play(_ result: WebResult) {
+        let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+        webArtworkURLs[track.id] = result.thumbnailURL
+        let list = webResults.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
+        play(track, from: list.isEmpty ? [track] : list)
+    }
+
+    private static let pipedBase = "https://pipedapi.kavin.rocks"
+
+    private struct PipedSearchResponse: Decodable {
+        let items: [Item]
+
+        struct Item: Decodable {
+            let url: String
+            let title: String
+            let uploaderName: String?
+            let duration: Int?
+            let thumbnail: String?
+            let type: String?
+        }
+    }
+
+    private struct PipedStreamsResponse: Decodable {
+        struct Stream: Decodable {
+            let url: String
+            let bitrate: Int?
+            let mimeType: String?
+        }
+        let audioStreams: [Stream]
+    }
+
+    private static func pipedSearch(_ query: String) async -> [WebResult]? {
+        var components = URLComponents(string: "\(pipedBase)/search")!
+        components.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "filter", value: "music_songs")
+        ]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            let decoded = try JSONDecoder().decode(PipedSearchResponse.self, from: data)
+            var seen: Set<String> = []
+            return decoded.items.compactMap { item -> WebResult? in
+                guard item.type == nil || item.type == "stream" else { return nil }
+                guard let videoID = Self.videoID(fromPath: item.url), seen.insert(videoID).inserted else { return nil }
+                return WebResult(
+                    videoID: videoID,
+                    title: item.title,
+                    artist: item.uploaderName ?? "YouTube",
+                    duration: item.duration ?? 0,
+                    thumbnailURL: item.thumbnail.flatMap { URL(string: $0) }
+                )
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    private static func videoID(fromPath path: String) -> String? {
+        guard let range = path.range(of: "v=") else {
+            return path.split(separator: "/").last.map(String.init)
+        }
+        let value = path[range.upperBound...]
+        guard let end = value.firstIndex(of: "&") else { return String(value) }
+        return String(value[..<end])
+    }
+
+    private static func pipedAudioURL(videoID: String) async throws -> URL {
+        guard let url = URL(string: "\(pipedBase)/streams/\(videoID)") else {
+            throw LibraryFetchError.http(0)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        let decoded = try JSONDecoder().decode(PipedStreamsResponse.self, from: data)
+        let m4a = decoded.audioStreams.filter { ($0.mimeType ?? "").contains("mp4") }
+        let best = m4a.max { ($0.bitrate ?? 0) < ($1.bitrate ?? 0) } ?? decoded.audioStreams.first
+        guard let best, let streamURL = URL(string: best.url) else {
+            throw LibraryFetchError.http(404)
+        }
+        return streamURL
+    }
+
+    static func pipedVideoID(for track: Track) -> String? {
+        guard track.id.hasPrefix("piped:") else { return nil }
+        return String(track.id.dropFirst("piped:".count))
+    }
+
     // MARK: Favorites
 
     func isFavorite(_ track: Track) -> Bool {
@@ -544,10 +697,29 @@ final class MusicStore {
         trackDuration = 0
         setUpAudioSession()
         setUpRemoteCommands()
-        let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
-        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
-        player.play()
+        if let videoID = Self.pipedVideoID(for: track) {
+            player.replaceCurrentItem(with: nil)
+            Task { await startPipedTrack(track: track, videoID: videoID) }
+        } else {
+            let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
+            player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            player.play()
+        }
         updateNowPlayingInfo()
+    }
+
+    private func startPipedTrack(track: Track, videoID: String) async {
+        do {
+            let streamURL = try await Self.pipedAudioURL(videoID: videoID)
+            guard currentTrack?.id == track.id else { return }
+            let item = AVPlayerItem(url: streamURL)
+            player.replaceCurrentItem(with: item)
+            player.play()
+            updateNowPlayingInfo()
+        } catch {
+            guard currentTrack?.id == track.id else { return }
+            errorMessage = "That song can't be played from the open Piped instance right now. Try another result."
+        }
     }
 
     static func streamURL(for track: Track) -> URL {
@@ -675,6 +847,7 @@ final class MusicStore {
     }
 
     private static func embeddedMetadata(for track: Track) async -> (title: String?, artist: String?, lyrics: String?) {
+        guard pipedVideoID(for: track) == nil else { return (nil, nil, nil) }
         let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
         guard let metadata = try? await asset.load(.metadata) else { return (nil, nil, nil) }
         var title: String?
@@ -784,6 +957,12 @@ final class MusicStore {
         guard artworkImages[track.id] == nil, !artworkLoading.contains(track.id) else { return }
         artworkLoading.insert(track.id)
         defer { artworkLoading.remove(track.id) }
+        if let thumbnail = webArtworkURLs[track.id],
+           let remote = await Self.downloadImage(from: thumbnail) {
+            artworkImages[track.id] = remote
+            updateNowPlayingInfo()
+            return
+        }
         let embedded = await Self.embeddedArtwork(for: track)
         var image = embedded
         if image == nil {
@@ -795,7 +974,17 @@ final class MusicStore {
         }
     }
 
+    private static func downloadImage(from url: URL) async -> UIImage? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return UIImage(data: data)
+    }
+
     private static func embeddedArtwork(for track: Track) async -> UIImage? {
+        guard pipedVideoID(for: track) == nil else { return nil }
         let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
         guard let metadata = try? await asset.load(.metadata) else { return nil }
         for item in metadata where item.commonKey?.rawValue == AVMetadataKey.commonKeyArtwork.rawValue {

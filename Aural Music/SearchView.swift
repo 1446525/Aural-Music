@@ -4,10 +4,6 @@ struct SearchView: View {
     let store: MusicStore
     @State private var query = ""
 
-    private var results: [Track] {
-        store.search(query)
-    }
-
     private var isSearching: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -21,20 +17,8 @@ struct SearchView: View {
                     .foregroundStyle(.white)
                     .padding(.top, 6)
 
-                if store.isConnected {
-                    searchField
-                    resultsContent
-                } else {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("Connect once, then search every track in your library.")
-                            .font(.system(size: 14))
-                            .foregroundStyle(AuralPalette.muted)
-                            .lineSpacing(4)
-                        ConnectLibraryButton(store: store)
-                    }
-                    .padding(20)
-                    .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
+                searchField
+                resultsContent
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 32)
@@ -46,6 +30,9 @@ struct SearchView: View {
             if !store.isConnected && store.tracks.isEmpty {
                 await store.connect()
             }
+        }
+        .task(id: query) {
+            await store.searchWeb(query)
         }
     }
 
@@ -79,32 +66,18 @@ struct SearchView: View {
     @ViewBuilder
     private var resultsContent: some View {
         if isSearching {
-            if results.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "music.note.magnifyingglass")
-                        .font(.system(size: 28))
-                        .foregroundStyle(AuralPalette.muted)
-                    Text("No results found")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text("Try a different artist or song title.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(AuralPalette.muted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 40)
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Songs")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white)
-                    ForEach(results) { track in
-                        SongRow(store: store, track: track) {
-                            store.play(track, from: results)
-                        }
-                    }
-                }
+            onlineResults
+            libraryResults
+        } else if !store.isConnected {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Connect to include your own library in search. Online results work without it.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AuralPalette.muted)
+                    .lineSpacing(4)
+                ConnectLibraryButton(store: store)
             }
+            .padding(20)
+            .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else if store.tracks.isEmpty {
             EmptyCollectionCard(
                 icon: "music.note",
@@ -114,7 +87,7 @@ struct SearchView: View {
         } else {
             VStack(alignment: .leading, spacing: 20) {
                 if !store.recentTracks.isEmpty {
-                    Shelf(title: "Recent searches") {
+                    Shelf(title: "Recent plays") {
                         ForEach(store.recentTracks.prefix(6)) { track in
                             TrackCard(store: store, track: track) {
                                 store.play(track, from: store.recentTracks)
@@ -122,17 +95,141 @@ struct SearchView: View {
                         }
                     }
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Browse your library")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white)
-                    ForEach(store.tracks.prefix(8)) { track in
-                        SongRow(store: store, track: track) {
-                            store.play(track, from: store.tracks)
+                if !store.tracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Browse your library")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.white)
+                        ForEach(store.tracks.prefix(8)) { track in
+                            SongRow(store: store, track: track) {
+                                store.play(track, from: store.tracks)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var onlineResults: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("From YouTube")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+                if store.isLoadingWebResults {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(AuralPalette.muted)
+                }
+            }
+
+            if store.webResults.isEmpty {
+                if store.isLoadingWebResults {
+                    Text("Looking for matches…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AuralPalette.muted)
+                } else if store.webSearchFailed {
+                    Text("The open Piped instance didn't answer. Try again in a moment.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AuralPalette.muted)
+                } else {
+                    Text("No matches found.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AuralPalette.muted)
+                }
+            } else {
+                ForEach(store.webResults) { result in
+                    WebResultRow(store: store, result: result)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var libraryResults: some View {
+        let results = store.search(query)
+        if !results.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("From your library")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+                ForEach(results) { track in
+                    SongRow(store: store, track: track) {
+                        store.play(track, from: results)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct WebResultRow: View {
+    let store: MusicStore
+    let result: WebResult
+
+    private var isCurrent: Bool {
+        store.currentTrack?.id == "piped:\(result.videoID)"
+    }
+
+    var body: some View {
+        Button {
+            store.play(result)
+        } label: {
+            HStack(spacing: 12) {
+                ThumbnailView(url: result.thumbnailURL, size: 56)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(result.title)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isCurrent ? AuralPalette.coral : .white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(result.artist)
+                        .font(.system(size: 13))
+                        .foregroundStyle(AuralPalette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if result.duration > 0 {
+                    Text(durationLabel)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(AuralPalette.muted)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+        .accessibilityLabel("Play \(result.title) by \(result.artist)")
+    }
+
+    private var durationLabel: String {
+        String(format: "%d:%02d", result.duration / 60, result.duration % 60)
+    }
+}
+
+struct ThumbnailView: View {
+    let url: URL?
+    var size: CGFloat
+
+    var body: some View {
+        AsyncImage(url: url) { phase in
+            if let image = phase.image {
+                image
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    AuralPalette.elevated
+                    Image(systemName: "play.rectangle")
+                        .font(.system(size: size * 0.28, weight: .medium))
+                        .foregroundStyle(AuralPalette.muted)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(.rect(cornerRadius: 6, style: .continuous))
+        .accessibilityHidden(true)
     }
 }

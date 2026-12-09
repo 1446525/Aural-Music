@@ -42,8 +42,8 @@ final class MusicStore {
     private static let musicFolder = "music"
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
     private static let groqKey = "GROQ_API_KEY"
-    private static let groqModel = "openai/gpt-oss-20b"
-    private static let aiTitlesKey = "aural.aiTitles.v2"
+    private static let groqModel = "llama-3.3-70b-versatile"
+    private static let aiTitlesKey = "aural.aiTitles.v4"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
@@ -254,14 +254,23 @@ final class MusicStore {
 
         // Works through the whole library in batches instead of stopping at 20 files.
         for batch in chunked(pending, size: 30) {
-            // Ask the model for its best guess of the real artist and title.
+            // Resolve what the Geometry Dash / Newgrounds data says first, and
+            // hand it to the model so it answers from real information.
+            let hints = await gdHints(for: batch)
+
+            // Ask the model for the final artist and title, using the hints.
             var results: [String: CachedTitle] = [:]
-            if !apiKey.isEmpty, let groqResults = await groqClean(batch, apiKey: apiKey) {
+            if !apiKey.isEmpty, let groqResults = await groqClean(batch, hints: hints, apiKey: apiKey) {
                 results = groqResults
             }
 
-            // For whatever the model could not name, search music databases
-            // with the file name itself.
+            // Where the model still couldn't name a file but the GD data did,
+            // the lookup itself is the answer.
+            for (file, hint) in hints where results[file] == nil {
+                results[file] = hint.title
+            }
+
+            // For whatever is left, search music databases with the file name.
             let missed = batch.filter { results[$0] == nil }
             if !missed.isEmpty {
                 for (file, guess) in await filenameSearchResults(for: missed) {
@@ -289,18 +298,29 @@ final class MusicStore {
         return stride(from: 0, to: items.count, by: size).map { Array(items[$0 ..< min($0 + size, items.count)]) }
     }
 
-    private static func groqClean(_ files: [String], apiKey: String) async -> [String: CachedTitle]? {
+    private static func groqClean(_ files: [String], hints: [String: GDHint], apiKey: String) async -> [String: CachedTitle]? {
         var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 45
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let fileNames = files.joined(separator: "\n")
+        let hintLines = files.compactMap { file -> String? in
+            guard let hint = hints[file] else { return nil }
+            return "- \"\(file)\": \(hint.text)"
+        }.joined(separator: "\n")
+        let hintSection = hintLines.isEmpty ? "" : """
+
+        Song database lookups for these files:
+        \(hintLines)
+
+        Where a lookup is given, it comes from the Geometry Dash / Newgrounds song databases and is authoritative: use its artist and title as the answer exactly, only fixing trivial formatting. Where no lookup is given, fall back to your own knowledge of the song.
+        """
         let prompt = """
-        These are music file names. For each one, identify the real artist and song title. The names may be mangled by YouTube downloaders, so think about what song the words most likely refer to. Ignore website names, "mp3", quality tags like 320kbps or vbr, uploader tags like "Bass Boosted", and bracketed extras like (Official Video). If you are not confident of the real song, set both artist and title to "unknown" rather than guessing wildly. Reply with JSON only, one entry per input, keeping "file" exactly as given:
+        These are music file names. Most of them are songs used in Geometry Dash levels or uploaded to the Newgrounds Audio Portal — electronic, EDM, dubstep, chiptune and "NONG" songs by artists like Bossfight, KzX, Waterflame, Boom Kitty, Dimrain47, Creo, F-777, Camellia, Teminite, MDK, Panda Eyes, TMM43, Laszlo, XPrior, SplinterGate and Splinter17. For each one, identify the real artist and song title. Look at everything in the name: a leading number is a Newgrounds song ID and can be ignored, underscores are spaces, the artist often comes first, and separators like "-" or "___" divide artist from title. Ignore website names, "mp3", quality tags like 320kbps or vbr, uploader tags like "Bass Boosted", and bracketed extras like (Official Video). If you are not confident of the real song, set both artist and title to "unknown" rather than guessing wildly. Reply with JSON only, one entry per input, keeping "file" exactly as given:
         {"results":[{"file":"<original file name>","artist":"<artist>","title":"<song title>"}]}
 
-        \(fileNames)
+        \(fileNames)\(hintSection)
         """
         let payload: [String: Any] = [
             "model": groqModel,
@@ -348,8 +368,21 @@ final class MusicStore {
             await withTaskGroup(of: (String, CachedTitle).self) { group in
                 for (file, guess) in chunk {
                     group.addTask {
-                        let cleaned = await databaseMatch(artist: guess.artist, title: guess.title) ?? guess
-                        return (file, cleaned)
+                        // A file carrying a Newgrounds song ID resolves exactly.
+                        if let id = leadingSongID(inFileName: file),
+                           let gd = await gdSongLookup(songID: id) {
+                            return (file, gd)
+                        }
+                        // A file named after a GD level should get the song
+                        // that level actually uses.
+                        if let level = levelCandidate(for: file),
+                           let song = await levelSongLookup(levelName: level) {
+                            return (file, song)
+                        }
+                        if let hit = await databaseMatch(artist: guess.artist, title: guess.title) {
+                            return (file, hit)
+                        }
+                        return (file, guess)
                     }
                 }
                 for await (file, cleaned) in group { verified[file] = cleaned }
@@ -358,15 +391,16 @@ final class MusicStore {
         return verified
     }
 
-    /// Searches the databases with nothing but the file name, for songs the
-    /// model could not identify.
+    /// Searches the music databases with nothing but the file name, for songs
+    /// neither the model nor the GD sources could identify.
     private static func filenameSearchResults(for files: [String]) async -> [String: CachedTitle] {
         var found: [String: CachedTitle] = [:]
         for chunk in chunked(files, size: 8) {
             await withTaskGroup(of: (String, CachedTitle?).self) { group in
                 for file in chunk {
                     group.addTask {
-                        (file, await databaseMatch(artist: "", title: guessQuery(fromFileName: file)))
+                        let query = guessQuery(fromFileName: file)
+                        return (file, await databaseMatch(artist: "", title: query))
                     }
                 }
                 for await (file, guess) in group {
@@ -375,6 +409,114 @@ final class MusicStore {
             }
         }
         return found
+    }
+
+    // MARK: Geometry Dash / Newgrounds song lookup
+
+    /// A song the GD / Newgrounds data resolved for a file, both as text the
+    /// model can read and as the final artist and title.
+    private struct GDHint {
+        let text: String
+        let title: CachedTitle
+    }
+
+    /// Resolves every file it can through the GD sources: a leading Newgrounds
+    /// song ID, or a level name whose level's song is the answer.
+    private static func gdHints(for files: [String]) async -> [String: GDHint] {
+        var hints: [String: GDHint] = [:]
+        for chunk in chunked(files, size: 8) {
+            await withTaskGroup(of: (String, GDHint?).self) { group in
+                for file in chunk {
+                    group.addTask {
+                        if let id = leadingSongID(inFileName: file),
+                           let song = await gdSongLookup(songID: id) {
+                            return (file, GDHint(
+                                text: "The Newgrounds song ID \(id) in this file name resolves to \"\(song.title)\" by \(song.artist).",
+                                title: song))
+                        }
+                        if let level = levelCandidate(for: file),
+                           let song = await levelSongLookup(levelName: level) {
+                            return (file, GDHint(
+                                text: "The Geometry Dash level \"\(level)\" uses the song \"\(song.title)\" by \(song.artist).",
+                                title: song))
+                        }
+                        return (file, nil)
+                    }
+                }
+                for await (file, hint) in group {
+                    if let hint { hints[file] = hint }
+                }
+            }
+        }
+        return hints
+    }
+
+    private static func leadingSongID(inFileName file: String) -> String? {
+        guard let match = file.range(of: "^[0-9]{3,8}", options: .regularExpression) else { return nil }
+        return String(file[match])
+    }
+
+    /// Asks the Geometry Dash servers for a song by its Newgrounds ID. The
+    /// reply is "1~~~title~~~artist~~~size~~~..." or "-1" when unknown.
+    private static func gdSongLookup(songID: String) async -> CachedTitle? {
+        var request = URLRequest(url: URL(string: "https://www.boomlings.com/database/getGJSong20.php")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = "secret=Wmfd2893gb7&songID=\(songID)".data(using: .utf8)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: data, encoding: .utf8), text.hasPrefix("1~~~")
+        else { return nil }
+        let fields = text.components(separatedBy: "~~~")
+        guard fields.count > 3 else { return nil }
+        let title = fields[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !artist.isEmpty else { return nil }
+        return CachedTitle(artist: artist, title: title)
+    }
+
+    // MARK: Geometry Dash level lookup
+
+    private struct GDBLevel: Decodable {
+        let name: String?
+        let downloads: Int?
+        let songName: String?
+        let songAuthor: String?
+    }
+
+    /// A file with no "artist - title" layout may be named after the Geometry
+    /// Dash level the song is used in; the level's own song is then the answer.
+    private static func levelCandidate(for file: String) -> String? {
+        let base = file.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
+        guard !base.contains(" - ") else { return nil }
+        let query = guessQuery(fromFileName: file)
+        return query.count >= 3 ? query : nil
+    }
+
+    /// Searches GD levels by name and returns the song of the best-matching
+    /// level. Remakes and copies ("Acheron auto", "noclip") rank far below the
+    /// original by downloads, so the most downloaded match wins.
+    private static func levelSongLookup(levelName: String) async -> CachedTitle? {
+        guard let encoded = levelName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://gdbrowser.com/api/search/\(encoded)") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let levels = try? JSONDecoder().decode([GDBLevel].self, from: data)
+        else { return nil }
+        let matches = levels.filter { level in
+            guard let name = level.name else { return false }
+            return matchScore(levelName, name) >= 0.7
+        }
+        guard let best = matches.max(by: { ($0.downloads ?? 0) < ($1.downloads ?? 0) }),
+              let song = best.songName, let author = best.songAuthor,
+              !song.isEmpty, !author.isEmpty
+        else { return nil }
+        return CachedTitle(artist: author, title: song)
     }
 
     private static func guessQuery(fromFileName file: String) -> String {

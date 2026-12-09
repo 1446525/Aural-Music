@@ -451,7 +451,7 @@ final class MusicStore {
         return hints
     }
 
-    private static func leadingSongID(inFileName file: String) -> String? {
+    private nonisolated static func leadingSongID(inFileName file: String) -> String? {
         guard let match = file.range(of: "^[0-9]{3,8}", options: .regularExpression) else { return nil }
         return String(file[match])
     }
@@ -488,7 +488,7 @@ final class MusicStore {
 
     /// A file with no "artist - title" layout may be named after the Geometry
     /// Dash level the song is used in; the level's own song is then the answer.
-    private static func levelCandidate(for file: String) -> String? {
+    private nonisolated static func levelCandidate(for file: String) -> String? {
         let base = file.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
         guard !base.contains(" - ") else { return nil }
         let query = guessQuery(fromFileName: file)
@@ -519,7 +519,7 @@ final class MusicStore {
         return CachedTitle(artist: author, title: song)
     }
 
-    private static func guessQuery(fromFileName file: String) -> String {
+    private nonisolated static func guessQuery(fromFileName file: String) -> String {
         var name = file.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
         name = name.replacingOccurrences(of: "[_\\-]+", with: " ", options: .regularExpression)
         name = name.replacingOccurrences(of: "\\([^)]*\\)|\\[[^]]*\\]", with: " ", options: .regularExpression)

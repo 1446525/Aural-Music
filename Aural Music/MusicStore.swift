@@ -75,7 +75,7 @@ final class MusicStore {
         UserDefaults.standard.set(model, forKey: groqModelKey)
     }
     private static let aiTitlesKey = "aural.aiTitles.v5"
-    private static let aiConsensusReviewedKey = "aural.aiConsensusReviewed.v2"
+    private static let aiConsensusReviewedKey = "aural.aiConsensusReviewed.v3"
     private static let manualTitlesKey = "aural.manualTitles"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
@@ -177,8 +177,9 @@ final class MusicStore {
 
         do {
             let fetched = try await Self.fetchTracks(token: token)
+            let previousTracks = tracks
             tracks = await Self.cleanedTracks(fetched)
-            synchronizeSavedTrackNames()
+            synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
             errorMessage = nil
             startPolling()
@@ -207,13 +208,20 @@ final class MusicStore {
         defer { isConnecting = false }
         guard let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty else { return }
         if let fresh = try? await Self.fetchTracks(token: token) {
+            let previousTracks = tracks
             tracks = await Self.cleanedTracks(fresh)
-            synchronizeSavedTrackNames()
+            synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
         }
     }
 
-    private func synchronizeSavedTrackNames() {
+    private func synchronizeSavedTrackNames(previousTracks: [Track]) {
+        let previousByID = Dictionary(uniqueKeysWithValues: previousTracks.map { ($0.id, $0) })
+        for track in tracks {
+            guard let previous = previousByID[track.id],
+                  (previous.title != track.title || previous.artist != track.artist) else { continue }
+            artworkImages.removeValue(forKey: track.id)
+        }
         let trackByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
         func canonicalTrack(_ saved: Track) -> Track {
             trackByID[saved.id] ?? Self.cleanedDisplayTrack(saved)
@@ -280,6 +288,19 @@ final class MusicStore {
         }
     }
 
+    private static let authoritativeTrackMetadata: [String: CachedTitle] = [
+        "YTDown.com_YouTube_Media_3iyrIQFKtYY_Toc-toc_patric_sebastien_vbr.mp3": CachedTitle(
+            artist: "Patrick Sébastien",
+            title: "Toc toc",
+            coverURL: "https://cdn-images.dzcdn.net/images/cover/71a99fa91672d299715ecf3442c0e16a/1000x1000-000000-80-0-0.jpg"
+        ),
+        "YTDown.com_YouTube_Media_hhE7QMXRE1g_Yael-Naim-New-Soul-Official-Video_009_vbr.mp3": CachedTitle(
+            artist: "Yael Naim",
+            title: "New Soul",
+            coverURL: "https://cdn-images.dzcdn.net/images/cover/f8269b9fbd0aff5c364b6a6ce80def7d/1000x1000-000000-80-0-0.jpg"
+        )
+    ]
+
     private struct GroqChatResponse: Decodable {
         struct Choice: Decodable {
             struct Message: Decodable { let content: String }
@@ -334,7 +355,7 @@ final class MusicStore {
         var cache = cachedAiTitles()
         var reviewedIDs = Set(UserDefaults.standard.stringArray(forKey: aiConsensusReviewedKey) ?? [])
         let pending = tracks
-            .filter { !reviewedIDs.contains($0.id) }
+            .filter { !reviewedIDs.contains($0.id) && !authoritativeTrackMetadata.keys.contains($0.id) }
             .map { $0.id }
         let tracksByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
         let apiKey = ApiKeyManager.shared.get(key: groqKey) ?? ""
@@ -434,6 +455,15 @@ final class MusicStore {
         }
 
         let manual = manualTitles()
+        for (file, metadata) in authoritativeTrackMetadata where tracksByID[file] != nil {
+            cache[file] = manual[file].map { CachedTitle(artist: $0.artist, title: $0.title) } ?? metadata
+            reviewedIDs.insert(file)
+        }
+        if let data = try? JSONEncoder().encode(cache) {
+            UserDefaults.standard.set(data, forKey: aiTitlesKey)
+        }
+        UserDefaults.standard.set(reviewedIDs.sorted(), forKey: aiConsensusReviewedKey)
+
         return tracks.map { track in
             // A manual rename always wins over the AI's answer.
             if let override = manual[track.id] {
@@ -931,6 +961,7 @@ final class MusicStore {
 
     private nonisolated static func guessQuery(fromFileName file: String) -> String {
         var name = file.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
+        name = cleanedFilenameText(name)
         name = name.replacingOccurrences(of: "[_\\-]+", with: " ", options: .regularExpression)
         name = name.replacingOccurrences(of: "\\([^)]*\\)|\\[[^]]*\\]", with: " ", options: .regularExpression)
         name = name.replacingOccurrences(of: "\\d{4,}", with: " ", options: .regularExpression)
@@ -1064,7 +1095,7 @@ final class MusicStore {
         if x == y { return 1 }
         let shorter = x.count <= y.count ? x : y
         let longer = x.count <= y.count ? y : x
-        if shorter.count >= 8, longer.hasPrefix(shorter + " ") || longer.hasSuffix(" " + shorter) {
+        if shorter.count >= 8, (longer.hasPrefix(shorter + " ") || longer.hasSuffix(" " + shorter)) {
             return 0.9
         }
         let xTokens = Set(x.split(separator: " ").map(String.init))
@@ -1093,7 +1124,10 @@ final class MusicStore {
         let noisePatterns = [
             #"(?i)\s*(?:\([^)]*(?:official|audio|video|lyrics?|youtube|y2mate|yt1s|yt5s|ytdown|mp3|flac|aac|kbps|\d{3,4}\s?p|high quality)[^)]*\)|\[[^]]*(?:official|audio|video|lyrics?|youtube|y2mate|yt1s|yt5s|ytdown|mp3|flac|aac|kbps|\d{3,4}\s?p|high quality)[^]]*\])"#,
             #"(?i)^(?:downloaded\s+from\s+)?(?:www\.)?(?:y2mate(?:\.com)?|yt1s(?:\.com)?|yt5s(?:\.com)?|ytdown(?:\.com)?|youtube(?:\.com)?)\s*(?:[-–—|_]\s*)*"#,
+            #"(?i)^(?:youtube[_ -]+)?media[_ -]+[a-z0-9_-]{11}[_ -]+"#,
+            #"(?i)[_-]+(?:official(?:[_-](?:music[_-])?video|[_-]audio)|lyrics?|audio|video|youtube).*$"#,
             #"(?i)\s*[-–—|]\s*(?:official(?:\s+(?:music\s+)?video|\s+audio)?|lyrics?|youtube|y2mate(?:\.com)?|yt1s(?:\.com)?|yt5s(?:\.com)?|ytdown(?:\.com)?|mp3|flac|aac|\d{2,3}\s?kbps|\d{3,4}\s?p)\b.*$"#,
+            #"(?i)[_ -]+(?:vbr|v0|v1|320kbps|128kbps)$"#,
             #"(?i)\b(?:\d{2,3}\s?kbps|\d{3,4}\s?p|320kbps|128kbps|mp3|flac|aac)\b"#,
             #"^[0-9]{3,8}\s*[-–—|_]\s*"#
         ]

@@ -9,6 +9,12 @@ struct TasteVector: Codable {
     var instrumentation: [String]
     var exclusions: [String]
 
+    enum CodingKeys: String, CodingKey {
+        case genres, valence, arousal, instrumentation, exclusions
+        case tempoMin = "tempo_min"
+        case tempoMax = "tempo_max"
+    }
+
     var summary: String {
         let genreList = genres.sorted { $0.value > $1.value }.prefix(3).map(\.key).joined(separator: ", ")
         return "genres \(genreList.isEmpty ? "unknown" : genreList); mood valence \(String(format: "%.2f", valence)), arousal \(String(format: "%.2f", arousal)); tempo \(tempoMin)-\(tempoMax) bpm; instruments \(instrumentation.prefix(3).joined(separator: ", "))"
@@ -394,11 +400,11 @@ final class DiscoveryEngine {
             algorithmVersion: Self.algorithmVersion,
             updatedAt: Self.timestamp(),
             stages: [
-                ("parse_taste_vector", "Groq \(Self.model)", "low|medium", "taste_vector", Self.stageATokenCap),
-                ("batch_candidate_score", "Groq \(Self.model)", "low", "batch_score", Self.stageBTokenCap),
-                ("visual_brief", "Groq \(Self.model)", "low", "visual_brief", 512),
-                ("visual_asset_job", "AI Horde images", "n/a", "horde_job", 0),
-                ("feedback_delta", "Groq \(Self.model)", "medium", "feedback_delta", 512)
+                (name: "parse_taste_vector", provider: "Groq \(Self.model)", effort: "low|medium", schema: "taste_vector", tokenCap: Self.stageATokenCap),
+                (name: "batch_candidate_score", provider: "Groq \(Self.model)", effort: "low", schema: "batch_score", tokenCap: Self.stageBTokenCap),
+                (name: "visual_brief", provider: "Groq \(Self.model)", effort: "low", schema: "visual_brief", tokenCap: 512),
+                (name: "visual_asset_job", provider: "AI Horde images", effort: "n/a", schema: "horde_job", tokenCap: 0),
+                (name: "feedback_delta", provider: "Groq \(Self.model)", effort: "medium", schema: "feedback_delta", tokenCap: 512)
             ],
             cacheRules: [
                 "Taste vectors cached by seed hash, one day TTL.",
@@ -436,7 +442,8 @@ final class DiscoveryEngine {
             .components(separatedBy: .newlines)
             .first { $0.hasPrefix("manifest_version:") }
             .flatMap { line -> Int? in
-                Int(line.split(separator: ":").last?.trimmingCharacters(in: .whitespaces) ?? "")
+                guard let value = line.split(separator: ":").last else { return nil }
+                return Int(String(value).trimmingCharacters(in: .whitespaces))
             } ?? 0
         var changelog: [String] = []
         if let start = text.range(of: "CHANGELOG") {

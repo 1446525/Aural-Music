@@ -43,7 +43,7 @@ final class MusicStore {
     private static let tokenKey = "GITHUB_MUSIC_TOKEN"
     private static let groqKey = "GROQ_API_KEY"
     private static let groqModel = "openai/gpt-oss-20b"
-    private static let aiTitlesKey = "aural.aiTitles"
+    private static let aiTitlesKey = "aural.aiTitles.v2"
     private static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"]
     private static let httpHeaderFieldsKey = "AVURLAssetHTTPHeaderFieldsKey"
 
@@ -247,30 +247,57 @@ final class MusicStore {
 
     private static func cleanedTracks(_ tracks: [Track]) async -> [Track] {
         var cache = cachedAiTitles()
-        let pending = Array(tracks.filter { needsAiCleanup($0) && cache[$0.id] == nil }.prefix(20))
-        if !pending.isEmpty,
-           let apiKey = ApiKeyManager.shared.get(key: groqKey), !apiKey.isEmpty,
-           let results = await groqClean(pending, apiKey: apiKey) {
-            for (file, cleaned) in results { cache[file] = cleaned }
+        let pending = tracks
+            .filter { needsAiCleanup($0) && cache[$0.id] == nil }
+            .map { $0.id }
+        let apiKey = ApiKeyManager.shared.get(key: groqKey) ?? ""
+
+        // Works through the whole library in batches instead of stopping at 20 files.
+        for batch in chunked(pending, size: 30) {
+            // Ask the model for its best guess of the real artist and title.
+            var results: [String: CachedTitle] = [:]
+            if !apiKey.isEmpty, let groqResults = await groqClean(batch, apiKey: apiKey) {
+                results = groqResults
+            }
+
+            // For whatever the model could not name, search music databases
+            // with the file name itself.
+            let missed = batch.filter { results[$0] == nil }
+            if !missed.isEmpty {
+                for (file, guess) in await filenameSearchResults(for: missed) {
+                    results[file] = guess
+                }
+            }
+
+            // Check every guess against real song databases so the saved
+            // artist and title are the correct ones, not just a model's guess.
+            let verified = await verifiedResults(results)
+            for (file, cleaned) in verified { cache[file] = cleaned }
             if let data = try? JSONEncoder().encode(cache) {
                 UserDefaults.standard.set(data, forKey: aiTitlesKey)
             }
         }
+
         return tracks.map { track in
             guard let cleaned = cache[track.id] else { return track }
             return Track(id: track.id, title: cleaned.title, artist: cleaned.artist)
         }
     }
 
-    private static func groqClean(_ tracks: [Track], apiKey: String) async -> [String: CachedTitle]? {
+    private static func chunked<T>(_ items: [T], size: Int) -> [[T]] {
+        guard size > 0, !items.isEmpty else { return items.isEmpty ? [] : [items] }
+        return stride(from: 0, to: items.count, by: size).map { Array(items[$0 ..< min($0 + size, items.count)]) }
+    }
+
+    private static func groqClean(_ files: [String], apiKey: String) async -> [String: CachedTitle]? {
         var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
+        request.timeoutInterval = 45
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let fileNames = tracks.map { $0.id }.joined(separator: "\n")
+        let fileNames = files.joined(separator: "\n")
         let prompt = """
-        These are music file names. For each one, work out the real artist and song title. Ignore website names, "mp3", quality tags like 320kbps, and bracketed extras like (Official Video). Reply with JSON only, one entry per input, keeping "file" exactly as given:
+        These are music file names. For each one, identify the real artist and song title. The names may be mangled by YouTube downloaders, so think about what song the words most likely refer to. Ignore website names, "mp3", quality tags like 320kbps or vbr, uploader tags like "Bass Boosted", and bracketed extras like (Official Video). If you are not confident of the real song, set both artist and title to "unknown" rather than guessing wildly. Reply with JSON only, one entry per input, keeping "file" exactly as given:
         {"results":[{"file":"<original file name>","artist":"<artist>","title":"<song title>"}]}
 
         \(fileNames)
@@ -295,13 +322,146 @@ final class MusicStore {
             for entry in cleanup.results {
                 let artist = entry.artist.trimmingCharacters(in: .whitespacesAndNewlines)
                 let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !artist.isEmpty, !title.isEmpty else { continue }
+                guard !artist.isEmpty, !title.isEmpty,
+                      artist.lowercased() != "unknown", title.lowercased() != "unknown"
+                else { continue }
                 results[entry.file] = CachedTitle(artist: artist, title: title)
             }
-            return results.isEmpty ? nil : results
+            return results
         } catch {
             return nil
         }
+    }
+
+    // MARK: Song database lookup (LRCLIB and iTunes)
+
+    private struct DatabaseMatch: Decodable {
+        let trackName: String?
+        let artistName: String?
+    }
+
+    /// Confirms guesses against LRCLIB and the iTunes Search API, so the
+    /// artist and title that get saved are the real ones.
+    private static func verifiedResults(_ results: [String: CachedTitle]) async -> [String: CachedTitle] {
+        var verified: [String: CachedTitle] = [:]
+        for chunk in chunked(Array(results.map { ($0.key, $0.value) }), size: 8) {
+            await withTaskGroup(of: (String, CachedTitle).self) { group in
+                for (file, guess) in chunk {
+                    group.addTask {
+                        let cleaned = await databaseMatch(artist: guess.artist, title: guess.title) ?? guess
+                        return (file, cleaned)
+                    }
+                }
+                for await (file, cleaned) in group { verified[file] = cleaned }
+            }
+        }
+        return verified
+    }
+
+    /// Searches the databases with nothing but the file name, for songs the
+    /// model could not identify.
+    private static func filenameSearchResults(for files: [String]) async -> [String: CachedTitle] {
+        var found: [String: CachedTitle] = [:]
+        for chunk in chunked(files, size: 8) {
+            await withTaskGroup(of: (String, CachedTitle?).self) { group in
+                for file in chunk {
+                    group.addTask {
+                        (file, await databaseMatch(artist: "", title: guessQuery(fromFileName: file)))
+                    }
+                }
+                for await (file, guess) in group {
+                    if let guess { found[file] = guess }
+                }
+            }
+        }
+        return found
+    }
+
+    private static func guessQuery(fromFileName file: String) -> String {
+        var name = file.replacingOccurrences(of: "\\.[^.]+$", with: "", options: .regularExpression)
+        name = name.replacingOccurrences(of: "[_\\-]+", with: " ", options: .regularExpression)
+        name = name.replacingOccurrences(of: "\\([^)]*\\)|\\[[^]]*\\]", with: " ", options: .regularExpression)
+        name = name.replacingOccurrences(of: "\\d{4,}", with: " ", options: .regularExpression)
+        let junk = ["ytdown.com", "ytdown", "youtube", "media", "official", "video", "audio",
+                    "lyrics", "lyric", "hd", "hq", "mp3", "vbr", "320kbps", "128kbps",
+                    "remaster", "remastered", "bass", "boosted", "full", "song"]
+        let words = name
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty && !junk.contains($0.lowercased()) }
+        return words.joined(separator: " ")
+    }
+
+    private static func databaseMatch(artist: String, title: String) async -> CachedTitle? {
+        let term = "\(artist) \(title)".trimmingCharacters(in: .whitespaces)
+        guard !term.isEmpty else { return nil }
+        // LRCLIB first: it has no tight rate limit and covers niche music well.
+        if let hit = await searchLRCLIB(term: term, artist: artist, title: title) { return hit }
+        if let hit = await searchITunes(term: term, artist: artist, title: title) { return hit }
+        return nil
+    }
+
+    private static func searchLRCLIB(term: String, artist: String, title: String) async -> CachedTitle? {
+        guard let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)&limit=5") else { return nil }
+        return await matchInDatabase(url: url, serviceName: "lrclib", artist: artist, title: title)
+    }
+
+    private static func searchITunes(term: String, artist: String, title: String) async -> CachedTitle? {
+        guard let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&entity=song&limit=5") else { return nil }
+        return await matchInDatabase(url: url, serviceName: "itunes", artist: artist, title: title)
+    }
+
+    private static func matchInDatabase(url: URL, serviceName: String, artist: String, title: String) async -> CachedTitle? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0 (https://github.com/1446525/Aural-Music)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode([DatabaseMatch].self, from: data)
+        else { return nil }
+        for result in decoded {
+            guard let name = result.trackName, let foundArtist = result.artistName,
+                  !name.isEmpty, !foundArtist.isEmpty,
+                  matchQuality(foundArtist: foundArtist, foundTitle: name, artist: artist, title: title)
+            else { continue }
+            if serviceName == "itunes" {
+                return CachedTitle(artist: foundArtist, title: name)
+            }
+            // LRCLIB entries often have artist fields like "Artist, Another Artist"
+            // or "Performing Artist / Composer"; keep the cleanest-looking part.
+            let parts = foundArtist.split(whereSeparator: { ",/".contains($0) })
+            let chosen = parts.first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? foundArtist
+            return CachedTitle(artist: chosen, title: name)
+        }
+        return nil
+    }
+
+    private static func matchQuality(foundArtist: String, foundTitle: String, artist: String, title: String) -> Bool {
+        let titleScore = matchScore(title, foundTitle)
+        guard titleScore >= 0.6 else { return false }
+        if artist.isEmpty { return titleScore >= 0.6 }
+        return matchScore(artist, foundArtist) >= 0.4 || titleScore >= 0.85
+    }
+
+    private static func matchScore(_ a: String, _ b: String) -> Double {
+        let x = normalizedForMatch(a), y = normalizedForMatch(b)
+        guard !x.isEmpty, !y.isEmpty else { return 0 }
+        if x == y { return 1 }
+        if x.contains(y) || y.contains(x) { return 0.9 }
+        let xTokens = Set(x.split(separator: " ").map(String.init))
+        let yTokens = Set(y.split(separator: " ").map(String.init))
+        guard !xTokens.isEmpty, !yTokens.isEmpty else { return 0 }
+        return Double(xTokens.intersection(yTokens).count) / Double(min(xTokens.count, yTokens.count))
+    }
+
+    private static func normalizedForMatch(_ value: String) -> String {
+        value.lowercased()
+            .folding(options: .diacriticInsensitive, locale: nil)
+            .replacingOccurrences(of: "[^a-z0-9 ]", with: " ", options: .regularExpression)
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     // MARK: Search

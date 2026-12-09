@@ -44,6 +44,25 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - name: Add AI Horde key to app Info.plist
+        if: github.ref == 'refs/heads/main'
+        env:
+          AI_HORDE_API_KEY: ${{ secrets.AI_HORDE_API_KEY }}
+        run: |
+          if [[ -z "$AI_HORDE_API_KEY" ]]; then
+            echo "::error::Set the AI_HORDE_API_KEY Actions secret before building the release IPA."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          import plistlib
+          path = "Aural Music/Info.plist"
+          with open(path, "rb") as source:
+              info = plistlib.load(source)
+          info["AI_HORDE_API_KEY"] = os.environ["AI_HORDE_API_KEY"]
+          with open(path, "wb") as destination:
+              plistlib.dump(info, destination)
+          PY
       - name: Build unsigned device app
         run: >-
           xcodebuild

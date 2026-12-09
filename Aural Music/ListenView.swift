@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ListenView: View {
     let store: MusicStore
-    @State private var filter = HomeFilter.all
+    @State private var filter = HomeFilter.forYou
 
     var body: some View {
         ScrollView {
@@ -10,18 +10,18 @@ struct ListenView: View {
                 topBar
                 chips
 
-                if store.isConnected {
-                    if store.tracks.isEmpty {
-                        EmptyCollectionCard(
-                            icon: "music.note",
-                            title: "Your library is empty",
-                            subtitle: "Upload MP3s to the music folder of the Aural-Music repo on GitHub and they'll appear here."
-                        )
-                    } else {
-                        content
-                    }
-                } else {
+                if filter == .forYou {
+                    forYouContent
+                } else if !store.isConnected {
                     connectCard
+                } else if store.tracks.isEmpty {
+                    EmptyCollectionCard(
+                        icon: "music.note",
+                        title: "Your library is empty",
+                        subtitle: "Upload MP3s to the music folder of the Aural-Music repo on GitHub and they'll appear here."
+                    )
+                } else {
+                    libraryContent
                 }
             }
             .padding(.horizontal, 16)
@@ -35,6 +35,9 @@ struct ListenView: View {
             if !store.isConnected && store.tracks.isEmpty {
                 await store.connect()
             }
+        }
+        .task {
+            await store.loadRecommendationsIfNeeded()
         }
     }
 
@@ -81,19 +84,132 @@ struct ListenView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private var forYouContent: some View {
+        if store.recommendations.isEmpty {
+            EmptyCollectionCard(
+                icon: "sparkles",
+                title: store.isLoadingRecommendations ? "Building your mix" : "Your mix needs a few plays",
+                subtitle: store.isLoadingRecommendations
+                    ? "The AI is picking songs from what you play and search for."
+                    : "Play or search a few songs, then tap Refresh and Aural will build a mix for you."
+            )
+            if !store.isLoadingRecommendations {
+                MixRefreshButton(store: store)
+            }
+        } else {
+            mixHero
+            mixList
+        }
+    }
+
+    @ViewBuilder
+    private var mixHero: some View {
+        if let first = store.recommendations.first {
+            VStack(alignment: .leading, spacing: 14) {
+                TrackArtworkImage(track: recommendationTrack(first), store: store, size: 300, cornerRadius: 14)
+                    .frame(maxWidth: .infinity)
+                    .shadow(color: .black.opacity(0.35), radius: 24, y: 14)
+
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Aural mix")
+                            .font(.system(size: 24, weight: .bold))
+                            .tracking(-0.4)
+                            .foregroundStyle(.white)
+                        Text(store.recommendationReason ?? "Built from what you play and search for.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(AuralPalette.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        Task { await store.refreshRecommendations() }
+                    } label: {
+                        if store.isLoadingRecommendations {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                                .frame(width: 44, height: 44)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isLoadingRecommendations)
+                    .accessibilityLabel("Refresh your mix")
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.play(first, from: store.recommendations)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("Play")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .foregroundStyle(AuralPalette.background)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Play your mix")
+
+                    Button {
+                        store.play(first, from: store.recommendations.shuffled())
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("Shuffle")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(AuralPalette.surface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Shuffle your mix")
+                }
+            }
+        }
+    }
+
+    private var mixList: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("In your mix")
+                .font(.system(size: 21, weight: .bold))
+                .foregroundStyle(.white)
+            ForEach(store.recommendations) { result in
+                SongRow(store: store, track: recommendationTrack(result)) {
+                    store.play(result, from: store.recommendations)
+                }
+            }
+        }
+    }
+
+    private func recommendationTrack(_ result: WebResult) -> Track {
+        Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+    }
+
+    @ViewBuilder
+    private var libraryContent: some View {
         switch filter {
-        case .all:
-            recommendationsShelf
+        case .forYou:
+            EmptyView()
+        case .library:
             if !store.recentTracks.isEmpty {
                 recentShelf
             }
-            if !store.playlists.isEmpty {
-                playlistsShelf
-            }
             quickPicksShelf
-            allSongsList
-        case .songs:
             allSongsList
         case .playlists:
             playlistsShelf
@@ -106,71 +222,6 @@ struct ListenView: View {
             }
         case .favorites:
             favoritesList
-        }
-    }
-
-    private var recommendationsShelf: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("Made for you")
-                    .font(.system(size: 21, weight: .bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Button {
-                    Task { await store.refreshRecommendations() }
-                } label: {
-                    if store.isLoadingRecommendations {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(AuralPalette.muted)
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(AuralPalette.muted)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(store.isLoadingRecommendations)
-                .accessibilityLabel("Refresh recommendations")
-            }
-
-            if let reason = store.recommendationReason, !store.recommendations.isEmpty {
-                Text(reason)
-                    .font(.system(size: 13))
-                    .foregroundStyle(AuralPalette.muted)
-                    .lineLimit(2)
-            }
-
-            if store.recommendations.isEmpty {
-                Text(
-                    store.isLoadingRecommendations
-                        ? "Learning what you like…"
-                        : "Play a few songs and Aural will suggest music for you."
-                )
-                .font(.system(size: 13))
-                .foregroundStyle(AuralPalette.muted)
-                .padding(.vertical, 8)
-            } else {
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
-                        ForEach(store.recommendations) { result in
-                            TrackCard(store: store, track: Track(
-                                id: "piped:\(result.videoID)",
-                                title: result.title,
-                                artist: result.artist
-                            )) {
-                                store.play(result, from: store.recommendations)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-                .scrollIndicators(.hidden)
-                .padding(.horizontal, -16)
-            }
-        }
-        .task {
-            await store.loadRecommendationsIfNeeded()
         }
     }
 
@@ -280,8 +331,8 @@ struct ListenView: View {
 }
 
 private enum HomeFilter: String, CaseIterable, Identifiable {
-    case all
-    case songs
+    case forYou
+    case library
     case playlists
     case favorites
 
@@ -289,10 +340,33 @@ private enum HomeFilter: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .all: "All"
-        case .songs: "Songs"
+        case .forYou: "For you"
+        case .library: "Library"
         case .playlists: "Playlists"
         case .favorites: "Favorites"
         }
+    }
+}
+
+private struct MixRefreshButton: View {
+    let store: MusicStore
+
+    var body: some View {
+        Button {
+            Task { await store.refreshRecommendations() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("Build my mix")
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(AuralPalette.surface, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isLoadingRecommendations)
     }
 }

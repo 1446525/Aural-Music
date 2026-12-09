@@ -177,6 +177,9 @@ final class MusicStore {
             }
         }
         networkMonitor.start(queue: DispatchQueue(label: "aural.networkMonitor"))
+        // Start playing as soon as enough is buffered instead of waiting
+        // for a long stall-free stretch.
+        player.automaticallyWaitsToMinimizeStalling = false
 
         if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
@@ -3191,7 +3194,9 @@ final class MusicStore {
         setUpRemoteCommands()
         let resume = resumeAt.map { CMTime(seconds: $0, preferredTimescale: 600) }
         if let local = localURL(for: track) {
-            player.replaceCurrentItem(with: AVPlayerItem(url: local))
+            let item = AVPlayerItem(url: local)
+            item.preferredForwardBufferDuration = 30
+            player.replaceCurrentItem(with: item)
             if let resume { player.seek(to: resume) }
             player.play()
         } else if let videoID = Self.pipedVideoID(for: track) {
@@ -3203,7 +3208,9 @@ final class MusicStore {
         } else {
             isVideoMode = false
             let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
-            player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 30
+            player.replaceCurrentItem(with: item)
             if let resume { player.seek(to: resume) }
             player.play()
         }
@@ -3216,7 +3223,9 @@ final class MusicStore {
                 ? try await cachedVideoStreamURL(videoID: videoID)
                 : try await cachedAudioStreamURL(videoID: videoID)
             guard currentTrack?.id == track.id else { return }
-            player.replaceCurrentItem(with: AVPlayerItem(url: streamURL))
+            let item = AVPlayerItem(url: streamURL)
+            item.preferredForwardBufferDuration = 30
+            player.replaceCurrentItem(with: item)
             if let resumeAt {
                 player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
             }
@@ -3306,6 +3315,24 @@ final class MusicStore {
         let url = try await Self.pipedVideoStreamURL(videoID: videoID)
         resolvedVideoStreams[videoID] = (url, Date())
         return url
+    }
+
+    // Resolves a song's stream ahead of time when its row appears, so
+    // tapping it skips the API roundtrip entirely.
+    private var prepareOperations = 0
+
+    func prepareForPlayback(_ track: Track) {
+        guard isCurrentlyReachable, prepareOperations < 3 else { return }
+        guard let videoID = Self.pipedVideoID(for: track), !isDownloaded(track) else { return }
+        guard resolvedAudioStreams[videoID] == nil else { return }
+        prepareOperations += 1
+        Task {
+            defer { prepareOperations -= 1 }
+            _ = try? await cachedAudioStreamURL(videoID: videoID)
+            if isVideoMode {
+                _ = try? await cachedVideoStreamURL(videoID: videoID)
+            }
+        }
     }
 
     static func streamURL(for track: Track) -> URL {
@@ -3407,21 +3434,27 @@ final class MusicStore {
 
     private func makePlayerItem(for track: Track) async -> AVPlayerItem? {
         if let local = localURL(for: track) {
-            return AVPlayerItem(url: local)
+            let item = AVPlayerItem(url: local)
+            item.preferredForwardBufferDuration = 30
+            return item
         }
         if let videoID = Self.pipedVideoID(for: track) {
             do {
                 let url = isVideoMode
                     ? try await cachedVideoStreamURL(videoID: videoID)
                     : try await cachedAudioStreamURL(videoID: videoID)
-                return AVPlayerItem(url: url)
+                let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 30
+                return item
             } catch {
                 return nil
             }
         }
         let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
         _ = try? await asset.load(.isPlayable)
-        return AVPlayerItem(asset: asset)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 30
+        return item
     }
 
     func skipToPrevious() {

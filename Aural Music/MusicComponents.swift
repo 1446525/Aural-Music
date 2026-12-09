@@ -515,6 +515,9 @@ struct SongRow: View {
             .accessibilityLabel("Options for \(track.title)")
         }
         .padding(.vertical, 4)
+        .task(id: track.id) {
+            store.prepareForPlayback(track)
+        }
         .sheet(isPresented: $isEditingInfo) {
             NavigationStack {
                 Form {

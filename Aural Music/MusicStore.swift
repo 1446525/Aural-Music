@@ -2054,7 +2054,10 @@ final class MusicStore {
     var blockedArtists: [String] = []
 
     func loadRecommendationsIfNeeded() async {
-        guard recommendations.isEmpty, !isLoadingRecommendations else { return }
+        guard recommendations.isEmpty, !isLoadingRecommendations else {
+            await precacheRecommendations()
+            return
+        }
         await refreshRecommendations()
     }
 
@@ -2164,6 +2167,51 @@ final class MusicStore {
         UserDefaults.standard.set(blockedArtists, forKey: Self.blockedArtistsKey)
     }
 
+    // MARK: For You precache
+
+    var precacheProgress: Double?
+    var precacheCachedCount = 0
+    var precacheTotalCount = 0
+    private var isPrecaching = false
+
+    func precacheRecommendations() async {
+        guard !isPrecaching, !recommendations.isEmpty else { return }
+        isPrecaching = true
+        defer {
+            isPrecaching = false
+            precacheProgress = nil
+        }
+        let total = max(recommendations.count, 1)
+        precacheTotalCount = recommendations.count
+        var processed = 0
+        var cachedCount = 0
+        func reportProgress(_ fraction: Double) {
+            precacheProgress = min((Double(processed) + max(fraction, 0)) / Double(total), 1)
+        }
+        reportProgress(0)
+        for result in recommendations {
+            let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+            if isDownloaded(track) {
+                cachedCount += 1
+                precacheCachedCount = cachedCount
+                processed += 1
+                reportProgress(0)
+                continue
+            }
+            await download(track, isPrecache: true) { fraction in
+                reportProgress(fraction)
+            }
+            processed += 1
+            if isDownloaded(track) {
+                cachedCount += 1
+                precacheCachedCount = cachedCount
+            }
+            reportProgress(0)
+        }
+        precacheProgress = 1
+        try? await Task.sleep(nanoseconds: 700_000_000)
+    }
+
     func refreshRecommendations() async {
         guard !isLoadingRecommendations else { return }
         let seeds = tasteSeeds()
@@ -2254,6 +2302,8 @@ final class MusicStore {
         }
         let hordeAPIKey = Self.configuredHordeAPIKey()
         Task { await discovery.requestMoodBoard(for: visualTracks, apiKey: hordeAPIKey) }
+
+        Task { await precacheRecommendations() }
     }
 
     func play(_ result: WebResult, from list: [WebResult]) {
@@ -2558,7 +2608,7 @@ final class MusicStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func download(_ track: Track) async {
+    func download(_ track: Track, isPrecache: Bool = false, onProgress: ((Double) -> Void)? = nil) async {
         guard !isDownloaded(track), downloadProgress[track.id] == nil else { return }
         downloadProgress[track.id] = 0
 
@@ -2580,7 +2630,9 @@ final class MusicStore {
             }
             let size = try await Self.fetchFile(request: request, to: destination) { [weak self] fraction in
                 Task { @MainActor in
-                    self?.downloadProgress[track.id] = min(max(fraction, 0), 1)
+                    let clamped = min(max(fraction, 0), 1)
+                    self?.downloadProgress[track.id] = clamped
+                    onProgress?(clamped)
                 }
             }
             guard let size, size > 0 else { throw LibraryFetchError.http(0) }
@@ -2588,7 +2640,9 @@ final class MusicStore {
             persistDownloads()
         } catch {
             try? FileManager.default.removeItem(at: destination)
-            errorMessage = "Couldn't download \(track.title). Check your connection and try again."
+            if !isPrecache {
+                errorMessage = "Couldn't download \(track.title). Check your connection and try again."
+            }
         }
         downloadProgress[track.id] = nil
     }

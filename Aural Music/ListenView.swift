@@ -98,11 +98,27 @@ struct ListenView: View {
             }
         } else {
             mixHero
+            if let progress = store.precacheProgress {
+                precacheBar(progress)
+            }
             mixList
             if !store.artists.isEmpty {
                 artistsShelf
             }
         }
+    }
+
+    private func precacheBar(_ progress: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: progress)
+                .tint(AuralPalette.coral)
+            Text(progress >= 1
+                 ? "All \(store.precacheTotalCount) songs cached — they play instantly"
+                 : "Caching \(store.precacheCachedCount) of \(store.precacheTotalCount) songs…")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(AuralPalette.muted)
+        }
+        .padding(.top, 2)
     }
 
     @ViewBuilder

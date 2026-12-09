@@ -40,6 +40,28 @@ struct Artist: Identifiable, Hashable {
     var id: String { name }
 }
 
+struct DayStat: Identifiable {
+    let date: Date
+    let seconds: Double
+
+    var id: Date { date }
+}
+
+struct ArtistStat: Identifiable {
+    let name: String
+    let seconds: Double
+    let share: Double
+
+    var id: String { name }
+}
+
+struct SongStat: Identifiable {
+    let track: Track
+    let plays: Int
+
+    var id: String { track.id }
+}
+
 private struct GitHubContent: Decodable {
     let name: String
     let type: String
@@ -171,6 +193,10 @@ final class MusicStore {
         if let data = UserDefaults.standard.data(forKey: Self.listenedSecondsKey),
            let saved = try? JSONDecoder().decode([String: Double].self, from: data) {
             listenedSeconds = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.dailyListenedKey),
+           let saved = try? JSONDecoder().decode([String: Double].self, from: data) {
+            dailyListenedSeconds = saved
         }
         if let data = UserDefaults.standard.data(forKey: Self.recommendationsKey),
            let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
@@ -1742,12 +1768,78 @@ final class MusicStore {
     private static let playCountsKey = "aural.playCounts"
     private static let lookupsKey = "aural.lookups"
     private static let listenedSecondsKey = "aural.listenedSeconds"
+    private static let dailyListenedKey = "aural.dailyListened"
 
     var playCounts: [String: Int] = [:]
     var recentLookups: [String] = []
     var listenedSeconds: [String: Double] = [:]
+    var dailyListenedSeconds: [String: Double] = [:]
     @ObservationIgnored private var lastPlayedTime: Double = 0
     @ObservationIgnored private var listenedSincePersist: Double = 0
+
+    var totalListenedSeconds: Double {
+        listenedSeconds.values.reduce(0, +)
+    }
+
+    var lastSevenDays: [DayStat] {
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: Date())
+        return (0..<7).reversed().compactMap { offset -> DayStat? in
+            guard let date = calendar.date(byAdding: .day, value: -offset, to: startOfToday) else { return nil }
+            return DayStat(date: date, seconds: dailyListenedSeconds[Self.dayKey(date)] ?? 0)
+        }
+    }
+
+    var topArtistStats: [ArtistStat] {
+        var secondsByArtist: [String: Double] = [:]
+        for (id, seconds) in listenedSeconds {
+            guard let track = tracks.first(where: { $0.id == id }) ?? recentTracks.first(where: { $0.id == id }) else { continue }
+            let name = Self.cleanedDisplayTrack(track).artist
+            guard !name.isEmpty, name != "Unknown artist" else { continue }
+            secondsByArtist[name, default: 0] += seconds
+        }
+        let total = secondsByArtist.values.reduce(0, +)
+        return Array(
+            secondsByArtist
+                .map { ArtistStat(name: $0.key, seconds: $0.value, share: total > 0 ? $0.value / total : 0) }
+                .sorted { $0.seconds > $1.seconds }
+                .prefix(5)
+        )
+    }
+
+    var mostPlayedSongs: [SongStat] {
+        Array(
+            playCounts
+                .sorted { $0.value > $1.value }
+                .compactMap { id, plays -> SongStat? in
+                    guard let track = tracks.first(where: { $0.id == id }) ?? recentTracks.first(where: { $0.id == id }) else { return nil }
+                    return SongStat(track: Self.cleanedDisplayTrack(track), plays: plays)
+                }
+                .prefix(5)
+        )
+    }
+
+    func resetListeningStats() {
+        listenedSeconds = [:]
+        dailyListenedSeconds = [:]
+        playCounts = [:]
+        lastPlayedTime = 0
+        persistListenedSeconds()
+        persistDailyListened()
+        persistPlayCounts()
+    }
+
+    private static let dayKeyFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    private static func dayKey(_ date: Date) -> String {
+        dayKeyFormatter.string(from: date)
+    }
 
     var artists: [Artist] {
         var songCounts: [String: Int] = [:]
@@ -1798,10 +1890,17 @@ final class MusicStore {
         let delta = currentTime - lastPlayedTime
         guard delta > 0, delta < 10 else { return }
         listenedSeconds[track.id, default: 0] += delta
+        dailyListenedSeconds[Self.dayKey(Date()), default: 0] += delta
         listenedSincePersist += delta
         guard listenedSincePersist >= 15 else { return }
         listenedSincePersist = 0
         persistListenedSeconds()
+        persistDailyListened()
+    }
+
+    private func persistDailyListened() {
+        guard let data = try? JSONEncoder().encode(dailyListenedSeconds) else { return }
+        UserDefaults.standard.set(data, forKey: Self.dailyListenedKey)
     }
 
     private func persistListenedSeconds() {

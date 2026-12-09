@@ -18,6 +18,17 @@ struct LibraryView: View {
                         .tracking(-0.4)
                         .foregroundStyle(.white)
                     Spacer()
+                    NavigationLink {
+                        StatsView(store: store)
+                    } label: {
+                        Image(systemName: "chart.bar")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Listening stats")
                     Button {
                         isShowingAISettings = true
                     } label: {

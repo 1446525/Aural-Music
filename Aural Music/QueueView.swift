@@ -40,7 +40,7 @@ struct QueueView: View {
                                 .foregroundStyle(AuralPalette.muted)
                                 .listRowBackground(AuralPalette.surface)
                         } else {
-                            ForEach(store.upNext) { track in
+                            ForEach(Array(store.upNext.enumerated()), id: \.element.id) { index, track in
                                 Button {
                                     store.jumpToQueueItem(track)
                                 } label: {
@@ -63,6 +63,12 @@ struct QueueView: View {
                                 .buttonStyle(.plain)
                                 .listRowBackground(AuralPalette.surface)
                                 .accessibilityLabel("Play \(track.title) next")
+                            }
+                            .onDelete { offsets in
+                                store.removeUpNext(at: offsets)
+                            }
+                            .onMove { source, destination in
+                                store.moveUpNext(from: source, to: destination)
                             }
                         }
                     } header: {

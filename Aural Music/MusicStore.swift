@@ -3015,6 +3015,18 @@ final class MusicStore {
         return Array(queue[(queueIndex + 1)...])
     }
 
+    func removeUpNext(at offsets: IndexSet) {
+        let base = (queueIndex ?? -1) + 1
+        removeFromQueue(at: IndexSet(offsets.map { $0 + base }))
+    }
+
+    func moveUpNext(from source: IndexSet, to destination: Int) {
+        let base = (queueIndex ?? -1) + 1
+        queue.move(fromOffsets: IndexSet(source.map { $0 + base }), toOffset: destination + base)
+        shuffleBaseQueue = nil
+        clearPreloadedNext()
+    }
+
     // MARK: Downloads
 
     var totalDownloadBytes: Int64 {

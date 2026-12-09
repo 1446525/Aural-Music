@@ -134,6 +134,7 @@ final class MusicStore {
     private static let downloadsKey = "aural.downloads"
 
     let player = AVPlayer()
+    let discovery = DiscoveryEngine()
 
     var tracks: [Track] = []
     var aiDiagnostics: [AIDiagnosticEntry] = []
@@ -1733,6 +1734,7 @@ final class MusicStore {
             favorites.remove(at: index)
         } else {
             favorites.insert(track, at: 0)
+            discovery.recordFeedback(.like)
         }
         persistFavorites()
     }
@@ -1835,6 +1837,7 @@ final class MusicStore {
         persistRecents()
         playCounts[track.id, default: 0] += 1
         persistPlayCounts()
+        discovery.recordFeedback(.play)
     }
 
     private func persistRecents() {
@@ -2099,18 +2102,28 @@ final class MusicStore {
         isLoadingRecommendations = true
         defer { isLoadingRecommendations = false }
 
+        var promptSeeds = seeds
+        let groqAPIKey = ApiKeyManager.shared.get(key: Self.groqKey)
+        var taste = await discovery.tasteVector(for: seeds)
+        if let groqAPIKey, !groqAPIKey.isEmpty {
+            taste = await discovery.applyFeedbackIfNeeded(vector: taste, apiKey: groqAPIKey) ?? taste
+        }
+        if let taste {
+            promptSeeds.append("taste vector: \(taste.summary)")
+        }
+
         let blockedSongNames = blockedSongKeys.compactMap { key -> String? in
             let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
             return parts.count == 2 ? "\(parts[1]) by \(parts[0])" : nil
         }
         var plan = await Self.groqRecommendationPlan(
-            seeds: seeds,
+            seeds: promptSeeds,
             blockedArtists: blockedArtists,
             blockedSongs: blockedSongNames
         )
         if plan == nil {
             plan = await Self.hordeRecommendationPlan(
-                seeds: seeds,
+                seeds: promptSeeds,
                 blockedArtists: blockedArtists,
                 blockedSongs: blockedSongNames
             )
@@ -2137,6 +2150,21 @@ final class MusicStore {
             errorMessage = "Nothing new turned up for your taste yet. Try again after a few more plays."
             return
         }
+
+        let candidates = found.map { result in
+            DiscoveryEngine.CandidateInput(
+                videoID: result.videoID,
+                title: result.title,
+                artist: result.artist,
+                duration: result.duration,
+                popularity: 0.5
+            )
+        }
+        if let ranked = await discovery.rerank(candidates: candidates, seeds: promptSeeds) {
+            let scores = Dictionary(uniqueKeysWithValues: ranked.map { ($0.videoID, $0.score) })
+            found.sort { (scores[$0.videoID] ?? 0) > (scores[$1.videoID] ?? 0) }
+        }
+
         recommendations = Array(found.prefix(20))
         recommendationReason = plan.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         for result in recommendations {
@@ -2146,6 +2174,13 @@ final class MusicStore {
         }
         persistWebArtwork()
         persistRecommendations()
+        discovery.refreshManifest(reason: "mix refreshed with \(recommendations.count) songs")
+
+        let visualTracks = recommendations.prefix(4).map {
+            Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist)
+        }
+        let hordeAPIKey = Self.configuredHordeAPIKey()
+        Task { await discovery.requestMoodBoard(for: visualTracks, apiKey: hordeAPIKey) }
     }
 
     func play(_ result: WebResult, from list: [WebResult]) {
@@ -2626,6 +2661,7 @@ final class MusicStore {
 
     func skipToNext() {
         guard let queueIndex else { return }
+        discovery.recordFeedback(.skip)
         if queueIndex + 1 < queue.count {
             self.queueIndex = queueIndex + 1
             startCurrentTrack()

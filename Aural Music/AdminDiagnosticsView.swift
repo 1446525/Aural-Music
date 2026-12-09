@@ -79,6 +79,21 @@ private struct AdminDiagnosticsDashboard: View {
             }
 
             Section {
+                LabeledContent("Version", value: DiscoveryEngine.algorithmVersion)
+                LabeledContent("Last updated", value: store.discovery.lastUpdatedAt.isEmpty ? "not written yet" : store.discovery.lastUpdatedAt)
+                LabeledContent("Mood board", value: store.discovery.moodBoardStatus)
+                NavigationLink {
+                    AlgorithmManifestView(text: store.discovery.lastManifestText)
+                } label: {
+                    Label("View algorithm.txt", systemImage: "doc.text")
+                }
+            } header: {
+                Text("Algorithm")
+            } footer: {
+                Text("algorithm.txt is written on this device only, with no keys, prompts or audio. It is never uploaded.")
+            }
+
+            Section {
                 Button {
                     guard !isRerunning else { return }
                     isRerunning = true
@@ -227,5 +242,25 @@ private struct AIDiagnosticDetailView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+
+
+private struct AlgorithmManifestView: View {
+    let text: String
+
+    var body: some View {
+        ScrollView {
+            Text(text.isEmpty ? "algorithm.txt hasn't been written yet." : text)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+                .textSelection(.enabled)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .navigationTitle("algorithm.txt")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

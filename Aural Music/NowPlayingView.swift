@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 struct NowPlayingView: View {
@@ -32,6 +33,10 @@ struct NowPlayingView: View {
                 VStack(spacing: 0) {
                     if showLyrics {
                         lyricsPanel
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                    } else if store.isVideoMode, store.currentTrackHasVideo {
+                        videoStage
                             .padding(.horizontal, 16)
                             .padding(.top, 8)
                     } else {
@@ -135,6 +140,20 @@ struct NowPlayingView: View {
             Spacer()
 
             HStack(spacing: 0) {
+                if store.currentTrackHasVideo {
+                    Button {
+                        store.toggleVideoMode()
+                    } label: {
+                        Image(systemName: store.isVideoMode ? "music.note" : "play.rectangle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(store.isVideoMode ? AuralPalette.coral : .white)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.isVideoMode ? "Listen to audio only" : "Watch the video")
+                }
+
                 if showLyricsToggle {
                     Button {
                         withAnimation(.snappy) { showLyrics.toggle() }
@@ -358,6 +377,20 @@ struct NowPlayingView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Radio is on. Stop the radio.")
+    }
+
+    private var videoStage: some View {
+        VideoPlayer(player: store.player)
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .overlay {
+                if store.isVideoLoading {
+                    Rectangle()
+                        .fill(.black)
+                        .overlay(ProgressView().tint(.white))
+                        .allowsHitTesting(false)
+                }
+            }
     }
 
     private var scrubber: some View {

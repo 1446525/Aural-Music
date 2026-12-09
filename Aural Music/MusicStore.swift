@@ -1790,6 +1790,35 @@ final class MusicStore {
         return String(track.id.dropFirst("piped:".count))
     }
 
+    private static func pipedVideoStreamURL(videoID: String) async throws -> URL {
+        guard let base = await workingInstance() else {
+            throw LibraryFetchError.http(0)
+        }
+        guard let url = URL(string: "\(base)/api/v1/videos/\(videoID)") else {
+            throw LibraryFetchError.http(0)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        let decoded = try JSONDecoder().decode(RemoteVideo.self, from: data)
+        // Muxed streams carry both audio and video, which AVPlayer needs.
+        let muxed = (decoded.formatStreams ?? []).filter { ($0.type ?? "").contains("video/mp4") }
+        let sorted = muxed.sorted {
+            (Int($0.bitrate?.value ?? "") ?? 0) > (Int($1.bitrate?.value ?? "") ?? 0)
+        }
+        guard let best = sorted.first ?? muxed.first,
+              let value = best.url,
+              let streamURL = URL(string: value)
+        else {
+            throw LibraryFetchError.http(404)
+        }
+        return streamURL
+    }
+
     // MARK: Favorites
 
     func isFavorite(_ track: Track) -> Bool {
@@ -3127,34 +3156,89 @@ final class MusicStore {
         lastPlayedTime = 0
         progress = 0
         trackDuration = 0
+        if Self.pipedVideoID(for: track) == nil {
+            isVideoMode = false
+        }
+        loadCurrentSource()
+        updateNowPlayingInfo()
+    }
+
+    private func loadCurrentSource(resumeAt: Double? = nil) {
+        guard let track = currentTrack else { return }
         setUpAudioSession()
         setUpRemoteCommands()
+        let resume = resumeAt.map { CMTime(seconds: $0, preferredTimescale: 600) }
         if let local = localURL(for: track) {
             player.replaceCurrentItem(with: AVPlayerItem(url: local))
+            if let resume { player.seek(to: resume) }
             player.play()
         } else if let videoID = Self.pipedVideoID(for: track) {
             player.replaceCurrentItem(with: nil)
-            Task { await startPipedTrack(track: track, videoID: videoID) }
+            if isVideoMode { isVideoLoading = true }
+            Task {
+                await startPipedTrack(track: track, videoID: videoID, resumeAt: resumeAt, video: isVideoMode)
+            }
         } else {
+            isVideoMode = false
             let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
             player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            if let resume { player.seek(to: resume) }
             player.play()
         }
         updateNowPlayingInfo()
     }
 
-    private func startPipedTrack(track: Track, videoID: String) async {
+    private func startPipedTrack(track: Track, videoID: String, resumeAt: Double? = nil, video: Bool = false) async {
         do {
-            let streamURL = try await Self.pipedAudioURL(videoID: videoID)
+            let streamURL = video
+                ? try await Self.pipedVideoStreamURL(videoID: videoID)
+                : try await Self.pipedAudioURL(videoID: videoID)
             guard currentTrack?.id == track.id else { return }
-            let item = AVPlayerItem(url: streamURL)
-            player.replaceCurrentItem(with: item)
+            player.replaceCurrentItem(with: AVPlayerItem(url: streamURL))
+            if let resumeAt {
+                player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+            }
             player.play()
+            isVideoLoading = false
             updateNowPlayingInfo()
         } catch {
             guard currentTrack?.id == track.id else { return }
-            reportError("That song can't be played right now. Try another result.", error: error)
+            isVideoLoading = false
+            if video {
+                // Fall back to the audio stream when the video can't load.
+                isVideoMode = false
+                await startPipedTrack(track: track, videoID: videoID, resumeAt: resumeAt)
+            } else {
+                reportError("That song can't be played right now. Try another result.", error: error)
+            }
         }
+    }
+
+    // MARK: Video mode
+
+    var isVideoMode = false
+    var isVideoLoading = false
+
+    var currentTrackHasVideo: Bool {
+        guard let track = currentTrack else { return false }
+        return Self.pipedVideoID(for: track) != nil
+    }
+
+    func toggleVideoMode() {
+        setVideoMode(!isVideoMode)
+    }
+
+    func setVideoMode(_ enabled: Bool) {
+        guard let track = currentTrack else { return }
+        guard Self.pipedVideoID(for: track) != nil else {
+            errorMessage = "This song has no attached video."
+            return
+        }
+        guard enabled != isVideoMode else { return }
+        let resumeSeconds = player.currentTime().seconds
+        isVideoMode = enabled
+        isVideoLoading = enabled
+        loadCurrentSource(resumeAt: resumeSeconds > 0 ? resumeSeconds : nil)
     }
 
     static func streamURL(for track: Track) -> URL {

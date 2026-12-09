@@ -201,6 +201,10 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Download].self, from: data) {
             downloads = saved.filter { Self.downloadFileExists(named: $0.fileName) }
         }
+        if let data = UserDefaults.standard.data(forKey: Self.trackAddedAtKey),
+           let saved = try? JSONDecoder().decode([String: Date].self, from: data) {
+            trackAddedAt = saved
+        }
 
         if let data = UserDefaults.standard.data(forKey: Self.playCountsKey),
            let saved = try? JSONDecoder().decode([String: Int].self, from: data) {
@@ -279,6 +283,7 @@ final class MusicStore {
             let fetched = try await Self.fetchTracks(token: token)
             let previousTracks = tracks
             tracks = await Self.cleanedTracks(fetched)
+            recordTrackAdditions(fetched.map(\.id))
             aiDiagnostics = Self.savedAIDiagnostics()
             synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
@@ -336,9 +341,26 @@ final class MusicStore {
         if let fresh = try? await Self.fetchTracks(token: token) {
             let previousTracks = tracks
             tracks = await Self.cleanedTracks(fresh)
+            recordTrackAdditions(fresh.map(\.id))
             aiDiagnostics = Self.savedAIDiagnostics()
             synchronizeSavedTrackNames(previousTracks: previousTracks)
             isConnected = true
+        }
+    }
+
+    private static let trackAddedAtKey = "aural.trackAddedAt"
+
+    var trackAddedAt: [String: Date] = [:]
+
+    private func recordTrackAdditions(_ ids: [String]) {
+        var changed = false
+        for id in ids where trackAddedAt[id] == nil {
+            trackAddedAt[id] = Date()
+            changed = true
+        }
+        guard changed else { return }
+        if let data = try? JSONEncoder().encode(trackAddedAt) {
+            UserDefaults.standard.set(data, forKey: Self.trackAddedAtKey)
         }
     }
 

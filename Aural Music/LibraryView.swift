@@ -9,6 +9,7 @@ struct LibraryView: View {
     @State private var draftName = ""
     @State private var isShowingAISettings = false
     @State private var isImportingPlaylist = false
+    @State private var songSort: SongSort = .title
 
     var body: some View {
         ScrollView {
@@ -237,10 +238,14 @@ struct LibraryView: View {
             )
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                Text("\(store.downloads.count) \(store.downloads.count == 1 ? "song" : "songs") · \(downloadSizeText) on this device")
-                    .font(.system(size: 14))
-                    .foregroundStyle(AuralPalette.muted)
-                ForEach(store.downloads) { download in
+                HStack {
+                    Text("\(store.downloads.count) \(store.downloads.count == 1 ? "song" : "songs") · \(downloadSizeText) on this device")
+                        .font(.system(size: 14))
+                        .foregroundStyle(AuralPalette.muted)
+                    Spacer()
+                    sortMenu
+                }
+                ForEach(sortedDownloads) { download in
                     DownloadRow(store: store, download: download)
                 }
                 Text("Downloads play without a connection.")
@@ -283,12 +288,93 @@ struct LibraryView: View {
                 subtitle: "Upload audio files to the music folder of the Aural-Music repo on GitHub, then connect again."
             )
         } else {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(store.tracks) { track in
+            VStack(alignment: .leading, spacing: 10) {
+                sortMenu
+                ForEach(sortedLibraryTracks) { track in
                     SongRow(store: store, track: track) {
                         store.play(track, from: store.tracks)
                     }
                 }
+            }
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort by", selection: $songSort) {
+                ForEach(SongSort.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.arrow.down")
+                Text(songSort.title)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(AuralPalette.muted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.white.opacity(0.06), in: Capsule())
+        }
+        .accessibilityLabel("Sort songs")
+    }
+
+    private var sortedLibraryTracks: [Track] {
+        switch songSort {
+        case .title:
+            store.tracks.sorted {
+                $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        case .artist:
+            store.tracks.sorted {
+                $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending
+                    || ($0.artist.caseInsensitiveCompare($1.artist) == .orderedSame
+                        && $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending)
+            }
+        case .newest:
+            store.tracks.sorted {
+                (store.trackAddedAt[$0.id] ?? .distantPast) > (store.trackAddedAt[$1.id] ?? .distantPast)
+            }
+        case .mostPlayed:
+            store.tracks.sorted {
+                (store.playCounts[$0.id] ?? 0) > (store.playCounts[$1.id] ?? 0)
+            }
+        }
+    }
+
+    private var sortedDownloads: [Download] {
+        switch songSort {
+        case .title:
+            store.downloads.sorted {
+                $0.track.title.localizedCaseInsensitiveCompare($1.track.title) == .orderedAscending
+            }
+        case .artist:
+            store.downloads.sorted {
+                $0.track.artist.localizedCaseInsensitiveCompare($1.track.artist) == .orderedAscending
+            }
+        case .newest:
+            store.downloads
+        case .mostPlayed:
+            store.downloads.sorted {
+                (store.playCounts[$0.track.id] ?? 0) > (store.playCounts[$1.track.id] ?? 0)
+            }
+        }
+    }
+
+    private enum SongSort: String, CaseIterable, Identifiable {
+        case title
+        case artist
+        case newest
+        case mostPlayed
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .title: "Title"
+            case .artist: "Artist"
+            case .newest: "Newest added"
+            case .mostPlayed: "Most played"
             }
         }
     }

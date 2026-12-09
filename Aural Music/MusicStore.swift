@@ -140,6 +140,7 @@ final class MusicStore {
             recentTracks = saved
         }
         aiDiagnostics = Self.savedAIDiagnostics()
+        webArtworkURLs = Self.savedWebArtwork()
 
         statusCancellable = player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
@@ -1346,6 +1347,20 @@ final class MusicStore {
     private var webSearchTask: Task<Void, Never>?
     private var webArtworkURLs: [String: URL] = [:]
 
+    private static let webArtworkKey = "aural.webArtwork"
+
+    private func persistWebArtwork() {
+        let stored = webArtworkURLs.mapValues { $0.absoluteString }
+        UserDefaults.standard.set(stored, forKey: Self.webArtworkKey)
+    }
+
+    private static func savedWebArtwork() -> [String: URL] {
+        guard let stored = UserDefaults.standard.dictionary(forKey: webArtworkKey) as? [String: String] else {
+            return [:]
+        }
+        return stored.compactMapValues { URL(string: $0) }
+    }
+
     func searchWeb(_ term: String) async {
         let query = term.trimmingCharacters(in: .whitespacesAndNewlines)
         webSearchTask?.cancel()
@@ -1387,9 +1402,14 @@ final class MusicStore {
 
     func play(_ result: WebResult) {
         let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
-        webArtworkURLs[track.id] = result.thumbnailURL
+        if let thumbnail = result.thumbnailURL {
+            webArtworkURLs[track.id] = thumbnail
+            persistWebArtwork()
+        }
+        artworkImages.removeValue(forKey: track.id)
         let list = webResults.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
         play(track, from: list.isEmpty ? [track] : list)
+        Task { await loadArtwork(for: track) }
     }
 
     private static let pipedBase = "https://pipedapi.kavin.rocks"
@@ -2017,6 +2037,10 @@ final class MusicStore {
             recordArtworkStatus(trackID: track.id, status: "Embedded artwork loaded")
         } else if let remote = await Self.remoteArtwork(for: track) {
             image = remote.image
+            if let remoteURL = URL(string: remote.url) {
+                webArtworkURLs[track.id] = remoteURL
+                persistWebArtwork()
+            }
             recordArtworkStatus(trackID: track.id, status: "Remote artwork loaded", artworkURL: remote.url)
         } else {
             recordArtworkStatus(trackID: track.id, status: "No artwork image found")
@@ -2048,7 +2072,22 @@ final class MusicStore {
         }
         if let artwork = await deezerArtwork(for: display) { return artwork }
         if let artwork = await itunesArtwork(for: display) { return artwork }
-        return await musicBrainzArtwork(for: display)
+        if let artwork = await musicBrainzArtwork(for: display) { return artwork }
+        return await pipedThumbnail(for: display)
+    }
+
+    // Uses the Piped instance's YouTube thumbnail as a cover when nothing else has one.
+    private static func pipedThumbnail(for track: Track) async -> (image: UIImage, url: String)? {
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, title != "Unknown title", hasKnownArtist(artist) else { return nil }
+        guard let results = await pipedSearch("\(artist) \(title)") else { return nil }
+        let candidates = results.filter { $0.thumbnailURL != nil }
+        let best = candidates.first { matchScore(title, $0.title) >= 0.7 }
+            ?? candidates.first { matchScore(title, $0.title) >= 0.45 }
+        guard let best, let thumbnail = best.thumbnailURL,
+              let image = await downloadImage(from: thumbnail.absoluteString) else { return nil }
+        return (image, thumbnail.absoluteString)
     }
 
     private static func deezerArtwork(for track: Track) async -> (image: UIImage, url: String)? {

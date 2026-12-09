@@ -202,7 +202,7 @@ final class MusicStore {
         }
         if let data = UserDefaults.standard.data(forKey: Self.recommendationsKey),
            let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
-            recommendations = saved
+            recommendations = Self.removingDuplicates(saved)
         }
         recommendationReason = UserDefaults.standard.string(forKey: Self.recommendationReasonKey)
         blockedSongKeys = UserDefaults.standard.stringArray(forKey: Self.blockedSongsKey) ?? []
@@ -2087,6 +2087,78 @@ final class MusicStore {
         return blockedSongKeys.contains(key)
     }
 
+    // MARK: Duplicate removal
+
+    private static func removingDuplicates(_ results: [WebResult]) -> [WebResult] {
+        var groups: [String: [WebResult]] = [:]
+        var order: [String] = []
+        var ungrouped: [WebResult] = []
+        for result in results {
+            let key = duplicateKey(for: result.title, artist: result.artist)
+            guard !key.isEmpty else {
+                ungrouped.append(result)
+                continue
+            }
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(result)
+        }
+        let deduped = order.compactMap { key -> WebResult? in
+            guard let group = groups[key] else { return nil }
+            guard group.count > 1 else { return group.first }
+            return group.max { artistMatchScore($0, group: group) < artistMatchScore($1, group: group) } ?? group.first
+        }
+        return deduped + ungrouped
+    }
+
+    private static func duplicateKey(for title: String, artist: String) -> String {
+        var normalized = title.lowercased()
+        normalized = normalized.replacingOccurrences(
+            of: #"\([^)]*\)|\[[^\]]*\]"#,
+            with: " ",
+            options: .regularExpression
+        )
+        let noise = [
+            "official music video", "official video", "official audio", "lyrics",
+            "lyric video", "visualizer", "audio", "remastered", "remaster",
+            "music video", "mv", "m/v", "hd", "hq", "4k"
+        ]
+        for word in noise {
+            normalized = normalized.replacingOccurrences(of: word, with: " ")
+        }
+        let titleTokens = normalized
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        let compactArtist = compactedText(artist)
+        let songTokens = titleTokens.filter { token in
+            let compactToken = compactedText(token)
+            guard !compactToken.isEmpty, !compactArtist.isEmpty else { return true }
+            return !compactArtist.contains(compactToken)
+        }
+        return (songTokens.isEmpty ? titleTokens : songTokens).joined(separator: " ")
+    }
+
+    private static func artistMatchScore(_ result: WebResult, group: [WebResult]) -> Double {
+        var artist = compactedText(result.artist)
+        for suffix in ["vevo", "official", "topic", "music"] where artist.hasSuffix(suffix) {
+            artist = String(artist.dropLast(suffix.count))
+        }
+        guard !artist.isEmpty else { return 0 }
+        var score = compactedText(result.title).contains(artist) ? 1.0 : 0.0
+        let creditedElsewhere = group.contains { other in
+            other.videoID != result.videoID && compactedText(other.title).contains(artist)
+        }
+        if creditedElsewhere { score += 0.5 }
+        let plainArtist = result.artist.lowercased()
+        if plainArtist.contains("vevo") { score += 0.4 }
+        if plainArtist.contains("topic") { score += 0.3 }
+        if plainArtist.contains("official") { score += 0.2 }
+        return score
+    }
+
+    private static func compactedText(_ value: String) -> String {
+        value.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
     private func persistRecommendationBlocks() {
         UserDefaults.standard.set(blockedSongKeys, forKey: Self.blockedSongsKey)
         UserDefaults.standard.set(blockedArtists, forKey: Self.blockedArtistsKey)
@@ -2165,6 +2237,7 @@ final class MusicStore {
             found.sort { (scores[$0.videoID] ?? 0) > (scores[$1.videoID] ?? 0) }
         }
 
+        found = Self.removingDuplicates(found)
         recommendations = Array(found.prefix(20))
         recommendationReason = plan.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         for result in recommendations {

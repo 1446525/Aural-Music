@@ -274,6 +274,21 @@ struct NowPlayingView: View {
         }
     }
 
+    private var speedBinding: Binding<Double> {
+        Binding(
+            get: { store.playbackSpeed },
+            set: { store.setPlaybackSpeed($0) }
+        )
+    }
+
+    private var speedOptions: [Double] {
+        [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    }
+
+    private func speedLabel(_ speed: Double) -> String {
+        speed == 1 ? "1×" : "\(String(format: "%g", speed))×"
+    }
+
     private var secondaryControls: some View {
         HStack {
             Button {
@@ -302,6 +317,23 @@ struct NowPlayingView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(store.isFavorite(track) ? "Remove from favorites" : "Add to favorites")
+
+            Spacer()
+
+            Menu {
+                Picker("Playback speed", selection: speedBinding) {
+                    ForEach(speedOptions, id: \.self) { speed in
+                        Text(speedLabel(speed)).tag(speed)
+                    }
+                }
+            } label: {
+                Text(speedLabel(store.playbackSpeed))
+                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(store.playbackSpeed == 1 ? AuralPalette.muted : AuralPalette.coral)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Playback speed")
 
             Spacer()
 

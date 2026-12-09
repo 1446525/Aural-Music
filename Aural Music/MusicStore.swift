@@ -3181,7 +3181,7 @@ final class MusicStore {
             setUpAudioSession()
             setUpRemoteCommands()
             player.replaceCurrentItem(with: item)
-            player.play()
+            playAtSpeed()
         } else {
             loadCurrentSource()
         }
@@ -3195,10 +3195,11 @@ final class MusicStore {
         let resume = resumeAt.map { CMTime(seconds: $0, preferredTimescale: 600) }
         if let local = localURL(for: track) {
             let item = AVPlayerItem(url: local)
+            item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
             player.replaceCurrentItem(with: item)
             if let resume { player.seek(to: resume) }
-            player.play()
+            playAtSpeed()
         } else if let videoID = Self.pipedVideoID(for: track) {
             player.replaceCurrentItem(with: nil)
             if isVideoMode { isVideoLoading = true }
@@ -3209,10 +3210,11 @@ final class MusicStore {
             isVideoMode = false
             let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
             let item = AVPlayerItem(asset: asset)
+            item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
             player.replaceCurrentItem(with: item)
             if let resume { player.seek(to: resume) }
-            player.play()
+            playAtSpeed()
         }
         updateNowPlayingInfo()
     }
@@ -3224,12 +3226,13 @@ final class MusicStore {
                 : try await cachedAudioStreamURL(videoID: videoID)
             guard currentTrack?.id == track.id else { return }
             let item = AVPlayerItem(url: streamURL)
+            item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
             player.replaceCurrentItem(with: item)
             if let resumeAt {
                 player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
             }
-            player.play()
+            playAtSpeed()
             isVideoLoading = false
             updateNowPlayingInfo()
         } catch {
@@ -3353,11 +3356,32 @@ final class MusicStore {
         if player.timeControlStatus == .playing {
             player.pause()
         } else if player.currentItem != nil {
-            player.play()
+            playAtSpeed()
         } else if let first = queue.first ?? tracks.first {
             play(first, from: queue.isEmpty ? tracks : queue)
         }
         updateNowPlayingInfo()
+    }
+
+    // MARK: Playback speed
+
+    var playbackSpeed = 1.0
+
+    func setPlaybackSpeed(_ speed: Double) {
+        playbackSpeed = speed
+        applyPlaybackSpeed()
+        updateNowPlayingInfo()
+    }
+
+    private func applyPlaybackSpeed() {
+        if player.timeControlStatus == .playing {
+            player.rate = Float(playbackSpeed)
+        }
+    }
+
+    private func playAtSpeed() {
+        player.play()
+        applyPlaybackSpeed()
     }
 
     func skipToNext() {
@@ -3435,6 +3459,7 @@ final class MusicStore {
     private func makePlayerItem(for track: Track) async -> AVPlayerItem? {
         if let local = localURL(for: track) {
             let item = AVPlayerItem(url: local)
+            item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
             return item
         }
@@ -3444,6 +3469,7 @@ final class MusicStore {
                     ? try await cachedVideoStreamURL(videoID: videoID)
                     : try await cachedAudioStreamURL(videoID: videoID)
                 let item = AVPlayerItem(url: url)
+                item.audioTimePitchAlgorithm = .varispeed
                 item.preferredForwardBufferDuration = 30
                 return item
             } catch {
@@ -3453,6 +3479,7 @@ final class MusicStore {
         let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
         _ = try? await asset.load(.isPlayable)
         let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .varispeed
         item.preferredForwardBufferDuration = 30
         return item
     }
@@ -3841,7 +3868,7 @@ final class MusicStore {
             player.seek(to: .zero)
             progress = 0
             playbackAnchorDate = Date()
-            player.play()
+            playAtSpeed()
             updateNowPlayingInfo()
         } else if queueIndex + 1 < queue.count {
             advanceTo(index: queueIndex + 1)
@@ -3925,7 +3952,7 @@ final class MusicStore {
             info[MPMediaItemPropertyPlaybackDuration] = trackDuration
         }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = progress * trackDuration
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? playbackSpeed : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

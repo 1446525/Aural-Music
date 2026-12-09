@@ -64,7 +64,7 @@ final class DiscoveryEngine {
 
     // MARK: Configuration
 
-    static let algorithmVersion = "1.2.0"
+    static let algorithmVersion = "1.3.0"
     static let model = "openai/gpt-oss-120b"
     private static let groqEndpoint = "https://api.groq.com/openai/v1/chat/completions"
     private static let hordeBase = "https://aihorde.net/api/v2"
@@ -381,7 +381,7 @@ final class DiscoveryEngine {
         let changelog: [String]
     }
 
-    private static let manifestVersion = 3
+    private static let manifestVersion = 4
 
     func refreshManifest(reason: String) {
         let existing = readManifest()
@@ -407,10 +407,13 @@ final class DiscoveryEngine {
                 (name: "feedback_delta", provider: "Groq \(Self.model)", effort: "medium", schema: "feedback_delta", tokenCap: 512)
             ],
             cacheRules: [
+                "Taste seeds weight plays and listening time; artist affinity is reported separately.",
                 "Taste vectors cached by seed hash, one day TTL.",
                 "Stage B falls back to metadata ranking when Groq times out.",
                 "Mood board images cached locally and reused when the queue is busy.",
-                "Groq system and schema text is reused so prompt caching can hit."
+                "Groq system and schema text is reused so prompt caching can hit.",
+                "Mixes remember recently served songs and prefer fresh ones on refresh.",
+                "Each artist is capped at three songs per mix for variety."
             ],
             fallbackRules: [
                 "Circuit breaks to the cached taste vector when Groq p95 exceeds 4s for ten minutes.",

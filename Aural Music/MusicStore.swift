@@ -205,6 +205,7 @@ final class MusicStore {
             recommendations = Self.removingDuplicates(saved)
         }
         recommendationReason = UserDefaults.standard.string(forKey: Self.recommendationReasonKey)
+        servedVideoIDs = Set(UserDefaults.standard.stringArray(forKey: Self.servedMixKey) ?? [])
         blockedSongKeys = UserDefaults.standard.stringArray(forKey: Self.blockedSongsKey) ?? []
         blockedArtists = UserDefaults.standard.stringArray(forKey: Self.blockedArtistsKey) ?? []
         aiDiagnostics = Self.savedAIDiagnostics()
@@ -2031,27 +2032,85 @@ final class MusicStore {
     }
 
     private func tasteSeeds() -> [String] {
-        let topSongs = playCounts.sorted { $0.value > $1.value }.prefix(8).compactMap { id, count -> String? in
-            let known = tracks.first { $0.id == id } ?? recentTracks.first { $0.id == id }
-            guard let known else { return nil }
-            let display = Self.cleanedDisplayTrack(known)
-            guard !blockedArtists.contains(Self.normalizedForMatch(display.artist)) else { return nil }
-            return "\(display.title) — \(display.artist) (\(count) plays)"
+        // Songs ranked by plays and actual listening time — listening minutes
+        // weigh heavily, so half-skipped plays don't dominate the profile.
+        var songScores: [String: Double] = [:]
+        for (id, count) in playCounts {
+            songScores[id] = Double(count) * 2.0 + (listenedSeconds[id] ?? 0) / 90.0
         }
+        for (id, seconds) in listenedSeconds where songScores[id] == nil {
+            songScores[id] = seconds / 90.0
+        }
+        let topSongs = songScores
+            .sorted { $0.value > $1.value }
+            .prefix(10)
+            .compactMap { id, score -> String? in
+                let known = tracks.first { $0.id == id } ?? recentTracks.first { $0.id == id }
+                guard let known, score > 0.4 else { return nil }
+                let display = Self.cleanedDisplayTrack(known)
+                guard !blockedArtists.contains(Self.normalizedForMatch(display.artist)) else { return nil }
+                let plays = playCounts[id] ?? 0
+                let minutes = Int((listenedSeconds[id] ?? 0) / 60)
+                return "\(display.title) — \(display.artist) (\(plays) plays, \(minutes) min listened)"
+            }
         let lookups = recentLookups.prefix(6).map { "searched \"\($0)\"" }
-        return Array(topSongs) + lookups
+        return Array(topSongs) + artistAffinitySeeds() + lookups
+    }
+
+    private func artistAffinitySeeds() -> [String] {
+        var artistScores: [String: Double] = [:]
+        for (id, count) in playCounts {
+            let known = tracks.first { $0.id == id } ?? recentTracks.first { $0.id == id }
+            guard let known else { continue }
+            let display = Self.cleanedDisplayTrack(known)
+            let artist = Self.normalizedForMatch(display.artist)
+            guard !artist.isEmpty else { continue }
+            artistScores[display.artist, default: 0] += Double(count) + (listenedSeconds[id] ?? 0) / 120.0
+        }
+        return artistScores
+            .sorted { $0.value > $1.value }
+            .prefix(3)
+            .filter { $0.value >= 2 }
+            .map { "often listens to \($0.key)" }
     }
 
     // MARK: Recommendations
 
     private static let blockedSongsKey = "aural.blockedSongs"
     private static let blockedArtistsKey = "aural.blockedArtists"
+    private static let servedMixKey = "aural.servedMixVideoIDs"
 
     var recommendations: [WebResult] = []
     var recommendationReason: String?
     var isLoadingRecommendations = false
     var blockedSongKeys: [String] = []
     var blockedArtists: [String] = []
+    private var servedVideoIDs: Set<String> = []
+
+    private func markMixServed(_ results: [WebResult]) {
+        var ids = Array(servedVideoIDs)
+        for result in results where !ids.contains(result.videoID) {
+            ids.append(result.videoID)
+        }
+        if ids.count > 240 {
+            ids = Array(ids.suffix(240))
+        }
+        servedVideoIDs = Set(ids)
+        UserDefaults.standard.set(ids, forKey: Self.servedMixKey)
+    }
+
+    private static func cappingArtistRepetition(_ results: [WebResult], max: Int) -> [WebResult] {
+        var counts: [String: Int] = [:]
+        var kept: [WebResult] = []
+        for result in results {
+            let artist = normalizedForMatch(result.artist)
+            let current = counts[artist, default: 0]
+            guard current < max else { continue }
+            counts[artist] = current + 1
+            kept.append(result)
+        }
+        return kept
+    }
 
     func loadRecommendationsIfNeeded() async {
         guard recommendations.isEmpty, !isLoadingRecommendations else {
@@ -2319,6 +2378,8 @@ final class MusicStore {
             for result in results.prefix(6) {
                 guard seen.insert(result.videoID).inserted else { continue }
                 guard !isBlocked(result) else { continue }
+                // Drop clips, shorts and hour-long uploads; full songs only.
+                guard result.duration == 0 || (result.duration >= 45 && result.duration <= 900) else { continue }
                 let known = libraryTitles.contains { Self.matchScore($0, result.title) >= 0.8 }
                 guard !known else { continue }
                 found.append(result)
@@ -2344,7 +2405,12 @@ final class MusicStore {
         }
 
         found = Self.removingDuplicates(found)
-        recommendations = Array(found.prefix(20))
+        // Prefer songs this mix hasn't served before; repeats only fill the rest.
+        let fresh = found.filter { !servedVideoIDs.contains($0.videoID) }
+        let repeats = found.filter { servedVideoIDs.contains($0.videoID) }
+        let ordered = fresh.count >= 8 ? fresh + repeats : found
+        // Keep the mix varied: at most three songs per artist.
+        recommendations = Self.cappingArtistRepetition(Array(ordered.prefix(24)), max: 3)
         recommendationReason = plan.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         for result in recommendations {
             if let thumbnail = result.thumbnailURL {
@@ -2353,6 +2419,7 @@ final class MusicStore {
         }
         persistWebArtwork()
         persistRecommendations()
+        markMixServed(recommendations)
         discovery.refreshManifest(reason: "mix refreshed with \(recommendations.count) songs")
 
         let visualTracks = recommendations.prefix(4).map {

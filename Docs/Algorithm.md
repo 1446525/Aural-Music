@@ -257,3 +257,13 @@ CHANGELOG
 | 7 | algorithm.txt corrupt or truncated | File missing header or `manifest_version` | Regenerate from built-in defaults, changelog notes regeneration | Fresh manifest |
 | 8 | algorithm.txt version change | Stored manifest_version below current | Overwrite with defaults, changelog notes the upgrade | Fresh manifest |
 | 9 | Invidious search empty | No candidates | Keep the previous mix, keep the last reason | Previous mix remains |
+
+
+
+## v1.3 improvements (implemented)
+
+- **Seeds** — taste seeds now score each song as `2 × play count + listening minutes / 1.5`, so partially heard plays no longer dominate, and add up to three artist-affinity lines ("often listens to X") computed from plays plus listening time.
+- **Candidate quality** — the mix drops uploads shorter than 45 seconds (clips, shorts) and longer than 15 minutes (mixes, podcasts) before scoring.
+- **Novelty** — the last ~240 served videos are remembered; on refresh, songs the mix hasn't served before are preferred and repeats only fill the remainder.
+- **Diversity** — the final mix caps each artist at three songs so a single artist can't flood the feed.
+- `algorithm.txt` manifest version bumped to 4 with the new caching rules; regenerates on next launch.

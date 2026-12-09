@@ -99,6 +99,9 @@ struct ListenView: View {
         } else {
             mixHero
             mixList
+            if !store.artists.isEmpty {
+                artistsShelf
+            }
         }
     }
 

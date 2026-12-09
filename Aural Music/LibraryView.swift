@@ -77,6 +77,8 @@ struct LibraryView: View {
                         allTracksContent
                     case .favorites:
                         favoritesContent
+                    case .downloads:
+                        downloadsContent
                     }
                 }
             }
@@ -203,6 +205,34 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
+    private var downloadsContent: some View {
+        if store.downloads.isEmpty {
+            EmptyCollectionCard(
+                icon: "arrow.down.circle",
+                title: "Nothing downloaded yet",
+                subtitle: "Tap the ⋯ menu beside any song and choose Download to keep it on this device."
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("\(store.downloads.count) \(store.downloads.count == 1 ? "song" : "songs") · \(downloadSizeText) on this device")
+                    .font(.system(size: 14))
+                    .foregroundStyle(AuralPalette.muted)
+                ForEach(store.downloads) { download in
+                    DownloadRow(store: store, download: download)
+                }
+                Text("Downloads play without a connection.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(AuralPalette.muted)
+                    .padding(.top, 6)
+            }
+        }
+    }
+
+    private var downloadSizeText: String {
+        ByteCountFormatter.string(fromByteCount: store.totalDownloadBytes, countStyle: .file)
+    }
+
+    @ViewBuilder
     private var favoritesContent: some View {
         if store.favorites.isEmpty {
             EmptyCollectionCard(
@@ -245,6 +275,7 @@ private enum LibrarySection: String, CaseIterable, Identifiable {
     case playlists
     case songs
     case favorites
+    case downloads
 
     var id: String { rawValue }
     var title: String {
@@ -252,7 +283,55 @@ private enum LibrarySection: String, CaseIterable, Identifiable {
         case .playlists: "Playlists"
         case .songs: "Songs"
         case .favorites: "Favorites"
+        case .downloads: "Downloads"
         }
+    }
+}
+
+private struct DownloadRow: View {
+    let store: MusicStore
+    let download: Download
+
+    @State private var offset: CGFloat = 0
+
+    var body: some View {
+        SongRow(store: store, track: download.track) {
+            store.play(download.track, from: store.downloads.map(\.track))
+        }
+        .background(AuralPalette.background)
+        .offset(x: offset)
+        .overlay(alignment: .trailing) {
+            if offset < -8 {
+                Button {
+                    withAnimation(.snappy) { offset = 0 }
+                    store.removeDownload(download.track)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(AuralPalette.coral, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
+                .accessibilityLabel("Remove download")
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 14)
+                .onChanged { value in
+                    guard value.translation.width < 0 else { return }
+                    offset = max(value.translation.width, -76)
+                }
+                .onEnded { value in
+                    if value.translation.width < -56 {
+                        withAnimation(.snappy) { offset = 0 }
+                        store.removeDownload(download.track)
+                    } else {
+                        withAnimation(.snappy) { offset = 0 }
+                    }
+                }
+        )
     }
 }
 

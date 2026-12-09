@@ -26,6 +26,14 @@ struct WebResult: Identifiable, Hashable {
     var id: String { videoID }
 }
 
+struct Download: Codable, Identifiable, Hashable {
+    let track: Track
+    let fileName: String
+    let sizeBytes: Int64
+
+    var id: String { track.id }
+}
+
 private struct GitHubContent: Decodable {
     let name: String
     let type: String
@@ -94,6 +102,7 @@ final class MusicStore {
     private static let favoritesKey = "aural.favorites"
     private static let playlistsKey = "aural.playlists"
     private static let recentsKey = "aural.recents"
+    private static let downloadsKey = "aural.downloads"
 
     let player = AVPlayer()
 
@@ -104,6 +113,9 @@ final class MusicStore {
     var favorites: [Track] = []
     var playlists: [Playlist] = []
     var recentTracks: [Track] = []
+    var downloads: [Download] = []
+    var downloadProgress: [String: Double] = [:]
+    @ObservationIgnored private var downloadTasks: [String: URLSessionDownloadTask] = [:]
     var queue: [Track] = []
     var queueIndex: Int?
 
@@ -138,6 +150,11 @@ final class MusicStore {
         if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
             recentTracks = saved
+        }
+
+        if let data = UserDefaults.standard.data(forKey: Self.downloadsKey),
+           let saved = try? JSONDecoder().decode([Download].self, from: data) {
+            downloads = saved.filter { Self.downloadFileExists(named: $0.fileName) }
         }
         aiDiagnostics = Self.savedAIDiagnostics()
         webArtworkURLs = Self.savedWebArtwork()
@@ -1799,6 +1816,135 @@ final class MusicStore {
         return Array(queue[(queueIndex + 1)...])
     }
 
+    // MARK: Downloads
+
+    var totalDownloadBytes: Int64 {
+        downloads.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    func download(for track: Track) -> Download? {
+        downloads.first { $0.track.id == track.id }
+    }
+
+    func isDownloaded(_ track: Track) -> Bool {
+        download(for: track) != nil
+    }
+
+    func localURL(for track: Track) -> URL? {
+        guard let download = download(for: track) else { return nil }
+        let url = Self.downloadsFolder.appendingPathComponent(download.fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func download(_ track: Track) async {
+        guard !isDownloaded(track), downloadProgress[track.id] == nil else { return }
+        downloadProgress[track.id] = 0
+
+        let fileName = Self.downloadFileName(for: track)
+        let destination = Self.downloadsFolder.appendingPathComponent(fileName)
+        let videoID = Self.pipedVideoID(for: track)
+
+        do {
+            let source: URL
+            if let videoID {
+                source = try await Self.pipedAudioURL(videoID: videoID)
+            } else {
+                source = Self.streamURL(for: track)
+            }
+            var request = URLRequest(url: source)
+            request.timeoutInterval = 120
+            if videoID == nil, let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            let size = try await Self.fetchFile(request: request, to: destination) { [weak self] fraction in
+                Task { @MainActor in
+                    self?.downloadProgress[track.id] = min(max(fraction, 0), 1)
+                }
+            }
+            guard let size, size > 0 else { throw LibraryFetchError.http(0) }
+            downloads.insert(Download(track: track, fileName: fileName, sizeBytes: size), at: 0)
+            persistDownloads()
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            errorMessage = "Couldn't download \(track.title). Check your connection and try again."
+        }
+        downloadProgress[track.id] = nil
+    }
+
+    func removeDownload(_ track: Track) {
+        guard let download = download(for: track) else { return }
+        try? FileManager.default.removeItem(at: Self.downloadsFolder.appendingPathComponent(download.fileName))
+        downloads.removeAll { $0.track.id == track.id }
+        persistDownloads()
+    }
+
+    private func persistDownloads() {
+        guard let data = try? JSONEncoder().encode(downloads) else { return }
+        UserDefaults.standard.set(data, forKey: Self.downloadsKey)
+    }
+
+    private static var downloadsFolder: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let folder = base.appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private static func downloadFileName(for track: Track) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_()[]"))
+        let cleaned = track.id.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
+        return cleaned.isEmpty ? "\(track.id.hashValue).mp3" : cleaned
+    }
+
+    private static func downloadFileExists(named fileName: String) -> Bool {
+        FileManager.default.fileExists(atPath: downloadsFolder.appendingPathComponent(fileName).path)
+    }
+
+    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let destination: URL
+        let onProgress: @Sendable (Double) -> Void
+
+        init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+            self.destination = destination
+            self.onProgress = onProgress
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            guard totalBytesExpectedToWrite > 0 else { return }
+            onProgress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            // The temporary file is removed as soon as this returns, so move it now.
+            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.moveItem(at: location, to: destination)
+        }
+    }
+
+    private static func fetchFile(
+        request: URLRequest,
+        to destination: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Int64? {
+        let delegate = DownloadDelegate(destination: destination, onProgress: onProgress)
+        _ = try await URLSession.shared.download(for: request, delegate: delegate)
+        onProgress(1)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        return size > 0 ? size : nil
+    }
+
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         recordListen(track)
@@ -1806,7 +1952,10 @@ final class MusicStore {
         trackDuration = 0
         setUpAudioSession()
         setUpRemoteCommands()
-        if let videoID = Self.pipedVideoID(for: track) {
+        if let local = localURL(for: track) {
+            player.replaceCurrentItem(with: AVPlayerItem(url: local))
+            player.play()
+        } else if let videoID = Self.pipedVideoID(for: track) {
             player.replaceCurrentItem(with: nil)
             Task { await startPipedTrack(track: track, videoID: videoID) }
         } else {

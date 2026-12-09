@@ -234,11 +234,44 @@ struct SongRow: View {
         store.currentTrack?.id == track.id
     }
 
+    private var isDownloaded: Bool {
+        store.isDownloaded(track)
+    }
+
+    private var downloadProgress: Double? {
+        store.downloadProgress[track.id]
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             Button(action: onPlay) {
                 HStack(spacing: 12) {
-                    TrackArtworkImage(track: track, store: store, size: 56, cornerRadius: 6)
+                    ZStack(alignment: .bottomTrailing) {
+                        TrackArtworkImage(track: track, store: store, size: 56, cornerRadius: 6)
+                        if let downloadProgress {
+                            ZStack {
+                                Circle()
+                                    .fill(AuralPalette.background.opacity(0.8))
+                                Circle()
+                                    .trim(from: 0, to: max(downloadProgress, 0.06))
+                                    .stroke(AuralPalette.coral, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                                    .padding(2)
+                            }
+                            .frame(width: 24, height: 24)
+                            .offset(x: 6, y: 6)
+                        } else if isDownloaded {
+                            ZStack {
+                                Circle()
+                                    .fill(AuralPalette.coral)
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(AuralPalette.background)
+                            }
+                            .frame(width: 24, height: 24)
+                            .offset(x: 6, y: 6)
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title)
                             .font(.system(size: 15, weight: .medium))
@@ -280,6 +313,24 @@ struct SongRow: View {
                     }
                 } label: {
                     Label("Add to playlist", systemImage: "music.note.list")
+                }
+                if let downloadProgress {
+                    Button {} label: {
+                        Label("Downloading \(Int(downloadProgress * 100))%", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(true)
+                } else if isDownloaded {
+                    Button {
+                        store.removeDownload(track)
+                    } label: {
+                        Label("Remove download", systemImage: "arrow.down.circle.fill")
+                    }
+                } else {
+                    Button {
+                        Task { await store.download(track) }
+                    } label: {
+                        Label("Download", systemImage: "arrow.down.circle")
+                    }
                 }
                 Button {
                     store.toggleFavorite(track)

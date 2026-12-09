@@ -356,6 +356,13 @@ struct SongRow: View {
         store.downloadProgress[track.id]
     }
 
+    private func shareItem(for track: Track) -> String {
+        if let videoID = MusicStore.pipedVideoID(for: track) {
+            return "https://youtu.be/\(videoID)"
+        }
+        return "\(track.title) — \(track.artist)"
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 12) {
@@ -435,6 +442,9 @@ struct SongRow: View {
                     store.startRadio(for: track)
                 } label: {
                     Label("Start radio", systemImage: "dot.radiowaves.left.and.right")
+                }
+                ShareLink(item: shareItem(for: track)) {
+                    Label("Share", systemImage: "square.and.arrow.up")
                 }
                 Menu {
                     if store.playlists.isEmpty {

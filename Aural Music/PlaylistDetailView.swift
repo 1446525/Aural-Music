@@ -19,6 +19,15 @@ struct PlaylistDetailView: View {
         playlist.map { store.songs(in: $0) } ?? []
     }
 
+    private var shareText: String {
+        guard let playlist else { return "" }
+        var lines = [playlist.name]
+        for (index, track) in songs.enumerated() {
+            lines.append("\(index + 1). \(track.title) — \(track.artist)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     var body: some View {
         ZStack {
             AuralPalette.background.ignoresSafeArea()
@@ -109,6 +118,9 @@ struct PlaylistDetailView: View {
                 Spacer()
 
                 Menu {
+                    ShareLink(item: shareText) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
                     Button {
                         draftName = playlist.name
                         isRenaming = true

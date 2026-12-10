@@ -3350,6 +3350,10 @@ final class MusicStore {
         updateNowPlayingInfo()
     }
 
+    private func seekPlayer(toSeconds seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
     private func startPipedTrack(track: Track, videoID: String, resumeAt: Double? = nil, video: Bool = false) async {
         do {
             let streamURL = video
@@ -3360,9 +3364,7 @@ final class MusicStore {
             item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
             player.replaceCurrentItem(with: item)
-            if let resumeAt {
-                _ = await player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
-            }
+            if let resumeAt { seekPlayer(toSeconds: resumeAt) }
             playAtSpeed()
             isVideoLoading = false
             updateNowPlayingInfo()

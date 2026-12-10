@@ -3361,7 +3361,7 @@ final class MusicStore {
             item.preferredForwardBufferDuration = 30
             player.replaceCurrentItem(with: item)
             if let resumeAt {
-                player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+                _ = await player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
             }
             playAtSpeed()
             isVideoLoading = false

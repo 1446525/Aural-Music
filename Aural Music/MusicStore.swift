@@ -41,9 +41,9 @@ struct Download: Codable, Identifiable, Hashable {
 // A song load gets this long on one instance before the next takes over.
 private let instanceTimeout: TimeInterval = 5
 
-// YouTubeKit has to solve YouTube's player signature, which takes far longer
-// than an instance's plain JSON answer, so it gets a budget of its own.
-private let innerTubeTimeout: TimeInterval = 35
+// YouTubeKit gets this long to resolve a song before the instance chain takes
+// over. It has to solve YouTube's player signature, which can be slow.
+private let innerTubeTimeout: TimeInterval = 15
 
 // Where a song's stream came from, so a source that failed to hand AVPlayer a
 // playable stream can be skipped on the next attempt.

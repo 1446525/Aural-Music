@@ -2073,10 +2073,10 @@ final class MusicStore {
     // for the video, waiting out any preroll-ad delay first.
     private static func kitAudioURL(videoID: String) async throws -> URL {
         let url = try await withTimeout(instanceTimeout) {
-            guard let stream = try await YouTube(videoID: videoID).streams
-                .filterAudioOnly()
+            let streams = try await YouTube(videoID: videoID).streams
+            let playable = streams.filterAudioOnly()
                 .filter { $0.fileExtension == .m4a && $0.isNativelyPlayable }
-                .highestAudioBitrateStream()
+            guard let stream = playable.highestAudioBitrateStream()
             else { return nil as URL? }
             try await stream.waitUntilAvailable()
             return stream.url
@@ -2153,10 +2153,10 @@ final class MusicStore {
 
     private static func kitVideoStreamURL(videoID: String) async throws -> URL {
         let url = try await withTimeout(instanceTimeout) {
-            guard let stream = try await YouTube(videoID: videoID).streams
-                .filterVideoAndAudio()
+            let streams = try await YouTube(videoID: videoID).streams
+            let playable = streams.filterVideoAndAudio()
                 .filter { $0.fileExtension == .mp4 && $0.isNativelyPlayable }
-                .highestResolutionStream()
+            guard let stream = playable.highestResolutionStream()
             else { return nil as URL? }
             try await stream.waitUntilAvailable()
             return stream.url

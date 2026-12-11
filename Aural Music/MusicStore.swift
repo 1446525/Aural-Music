@@ -1862,7 +1862,7 @@ final class MusicStore {
         let address = "https://archive.org/advancedsearch.php"
             + "?q=title%3A%28\(term)%29%20AND%20mediatype%3A%28audio%29"
             + "&fl%5B%5D=identifier&fl%5B%5D=title"
-            + "&sort%5B%5D=downloads&sort%5B%5D=desc"
+            + "&sort%5B%5D=downloads%20desc"
             + "&rows=6&page=1&output=json"
         guard let url = URL(string: address) else { return [] }
         var request = URLRequest(url: url)
@@ -1899,10 +1899,18 @@ final class MusicStore {
         else { return nil }
         guard let file = payload.playableFile else { return nil }
 
-        let metadataTitle = payload.metadata?.title
-        let fallbackTitle = metadataTitle ?? itemTitle
-        let title = fallbackTitle.flatMap { $0.isEmpty ? nil : $0 } ?? file.title ?? file.name
-        let creator = payload.metadata?.creator?.value ?? ""
+        func nonEmpty(_ value: String?) -> String? {
+            guard let value,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return value
+        }
+
+        let title = nonEmpty(file.title)
+            ?? nonEmpty(payload.metadata?.title)
+            ?? nonEmpty(itemTitle)
+            ?? file.name
+        let fileCreator = nonEmpty(file.creator?.value) ?? nonEmpty(file.artist?.value)
+        let creator = fileCreator ?? nonEmpty(payload.metadata?.creator?.value) ?? ""
         let seconds = Int(Double(file.length?.value ?? "") ?? 0)
         return WebResult(
             videoID: "\(archiveTrackPrefix)\(identifier)/\(file.name)",
@@ -1959,6 +1967,8 @@ final class MusicStore {
             let length: FlexibleText?
             let source: String?
             let isPrivate: String?
+            let creator: FlexibleCreator?
+            let artist: FlexibleCreator?
 
             enum CodingKeys: String, CodingKey {
                 case name
@@ -1966,6 +1976,8 @@ final class MusicStore {
                 case length
                 case source
                 case isPrivate = "private"
+                case creator
+                case artist
             }
         }
 

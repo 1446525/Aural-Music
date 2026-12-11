@@ -381,7 +381,8 @@ struct NowPlayingView: View {
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 }
                 .foregroundStyle(store.crossfadeDuration == 0 ? AuralPalette.muted : AuralPalette.coral)
-                .frame(minWidth: 48, height: 44)
+                .frame(minWidth: 48)
+                .frame(height: 44)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("Crossfade")

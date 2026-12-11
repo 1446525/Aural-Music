@@ -1840,6 +1840,8 @@ final class MusicStore {
         return payload.data.compactMap { item -> WebResult? in
             guard let title = item.title, !title.isEmpty,
                   !item.id.isEmpty,
+                  item.isStreamable != false,
+                  item.isStreamGated != true,
                   seen.insert(item.id).inserted else { return nil }
             let artwork = item.artwork?.large ?? item.artwork?.small
             let artist = item.user?.name ?? ""
@@ -1942,6 +1944,8 @@ final class MusicStore {
             let duration: Int?
             let artwork: Artwork?
             let user: User?
+            let isStreamable: Bool?
+            let isStreamGated: Bool?
         }
 
         let data: [Item]

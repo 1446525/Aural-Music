@@ -1763,7 +1763,12 @@ final class MusicStore {
     // back to these; playback resolves through YouTubeKit and falls back to
     // these too.
     private static let instanceList = [
-        "https://yt.chocolatemoo53.com"
+        "https://yt.chocolatemoo53.com",
+        // Poke (formerly PokeTube) runs its own Invidious API behind this path
+        // prefix. Its pages are behind a JavaScript bot check, but the API
+        // answers JSON, so it's used exactly like any other instance: tried,
+        // and skipped again when it doesn't answer.
+        "https://invid-api.poketube.fun/bHj665PpYhUdPWuKPfZuQGoX"
     ]
     private static let instanceKey = "aural.ytInstance"
     private static var cachedInstance: String?

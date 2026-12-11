@@ -38,6 +38,51 @@ struct Download: Codable, Identifiable, Hashable {
     var id: String { track.id }
 }
 
+// A song load gets this long on one instance before the next takes over.
+private let instanceTimeout: TimeInterval = 5
+
+// YouTubeKit has to solve YouTube's player signature, which takes far longer
+// than an instance's plain JSON answer, so it gets a budget of its own.
+private let innerTubeTimeout: TimeInterval = 35
+
+// Where a song's stream came from, so a source that failed to hand AVPlayer a
+// playable stream can be skipped on the next attempt.
+enum StreamSource {
+    static let kit = "youtube-kit"
+}
+
+// A stream that is ready to hand AVPlayer, and where it came from.
+struct ResolvedStream: Sendable {
+    let url: URL
+    let source: String
+}
+
+// Lets whichever finishes first, the work or the timeout, answer once.
+final class TimeoutGate<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resolve(returning value: T) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+
+    func resolve(throwing error: Error) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(throwing: error)
+    }
+}
+
 struct Artist: Identifiable, Hashable {
     let name: String
 
@@ -196,6 +241,7 @@ final class MusicStore {
     }
 
     private var statusCancellable: AnyCancellable?
+    private var itemStatusCancellable: AnyCancellable?
     private var timeObserver: Any?
     @ObservationIgnored private var playbackObserverGeneration = UUID()
     private var endObserver: NSObjectProtocol?
@@ -209,10 +255,11 @@ final class MusicStore {
             }
         }
         networkMonitor.start(queue: DispatchQueue(label: "aural.networkMonitor"))
-        // Start playing as soon as enough is buffered instead of waiting
-        // for a long stall-free stretch.
-        player.automaticallyWaitsToMinimizeStalling = false
-        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
+        // A remote stream isn't ready the moment it is set, so AVPlayer has to
+        // wait for enough of it to buffer. With this off, a play rate is set on
+        // a stream that can't start yet and playback never begins.
+        player.automaticallyWaitsToMinimizeStalling = true
+        standbyPlayer.automaticallyWaitsToMinimizeStalling = true
         crossfadeDuration = min(max(UserDefaults.standard.integer(forKey: Self.crossfadeDurationKey), 0), 12)
 
         if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
@@ -1786,7 +1833,9 @@ final class MusicStore {
             return cachedPipedInstance
         }
         let preferred = UserDefaults.standard.string(forKey: pipedInstanceKey)
-        let ordered = preferred.map { [$0] + pipedInstanceList.filter { $0 != $0 } } ?? pipedInstanceList
+        let ordered = preferred.map { base in
+            [base] + pipedInstanceList.filter { $0 != base }
+        } ?? pipedInstanceList
         for base in ordered {
             if await pipedInstanceAnswers(base) {
                 cachedPipedInstance = base
@@ -1946,29 +1995,27 @@ final class MusicStore {
         }
     }
 
-    // A song load gets this long on one instance before the next takes over.
-    private static let instanceTimeout: TimeInterval = 5
-
-    // Runs work with a hard cap; past the cap it throws as a timeout so the
-    // caller can move on to the next instance.
-    private static func withTimeout<T: Sendable>(
+    // Runs work with a hard cap. Past the cap it throws as a timeout straight
+    // away instead of waiting for the work to finish, so a provider that is
+    // stuck can't hold up the next one. It runs off the main actor, so a slow
+    // signature solve doesn't block the app.
+    private nonisolated static func withTimeout<T: Sendable>(
         _ seconds: TimeInterval,
         _ work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T?.self) { group in
-            group.addTask { try await work() }
-            group.addTask {
+        try await withCheckedThrowingContinuation { continuation in
+            let gate = TimeoutGate(continuation: continuation)
+            Task {
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                    return nil
+                    gate.resolve(returning: try await work())
                 } catch {
-                    return nil
+                    gate.resolve(throwing: error)
                 }
             }
-            let first = try await group.next()!
-            group.cancelAll()
-            guard let result = first else { throw LibraryFetchError.http(408) }
-            return result
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                gate.resolve(throwing: LibraryFetchError.http(408))
+            }
         }
     }
 
@@ -1997,54 +2044,62 @@ final class MusicStore {
     // first, then the rest, then the Piped instances as a last resort.
     private static func orderedPlaybackBases() -> [String] {
         let preferred = UserDefaults.standard.string(forKey: instanceKey)
-        let invidious = preferred.map { [$0] + instanceList.filter { $0 != $0 } } ?? instanceList
-        return invidious + pipedInstanceList
+            ?? instanceList[0]
+        let invidious = [preferred] + instanceList.filter { $0 != preferred }
+        let piped = pipedInstanceList.filter { !invidious.contains($0) }
+        return invidious + piped
+    }
+
+    private static func rememberPlaybackBase(_ base: String) {
+        if pipedInstanceList.contains(base) {
+            cachedPipedInstance = base
+            cachedPipedInstanceDate = Date()
+            UserDefaults.standard.set(base, forKey: pipedInstanceKey)
+        } else {
+            cachedInstance = base
+            cachedInstanceDate = Date()
+            UserDefaults.standard.set(base, forKey: instanceKey)
+        }
+    }
+
+    private static func forgetPlaybackBase(_ base: String) {
+        if pipedInstanceList.contains(base) {
+            if cachedPipedInstance == base {
+                cachedPipedInstance = nil
+                cachedPipedInstanceDate = nil
+            }
+        } else if cachedInstance == base {
+            cachedInstance = nil
+            cachedInstanceDate = nil
+        }
     }
 
     // Tries each instance in order. A load that fails or exceeds
     // `instanceTimeout` on one instance switches to the next automatically,
     // and a success is remembered so later loads start on the working host.
-    private static func withFailover(
-        _ attempt: @escaping @Sendable (String) async throws -> URL
-    ) async throws -> URL {
-        for base in orderedPlaybackBases() {
+    // Sources that already failed for this song are skipped.
+    private static func instanceStream(
+        videoID: String,
+        video: Bool,
+        excluding failedSources: Set<String>
+    ) async throws -> ResolvedStream {
+        var lastError: Error = LibraryFetchError.http(0)
+        for base in orderedPlaybackBases() where !failedSources.contains(base) {
             do {
-                let url = try await withTimeout(instanceTimeout) {
-                    try await attempt(base)
+                let url = try await withTimeout(instanceTimeout) { () async throws -> URL in
+                    if video {
+                        return try await resolveVideoStreamURL(videoID: videoID, base: base)
+                    }
+                    return try await resolveAudioURL(videoID: videoID, base: base)
                 }
-                if pipedInstanceList.contains(base) {
-                    cachedPipedInstance = base
-                    cachedPipedInstanceDate = Date()
-                    UserDefaults.standard.set(base, forKey: pipedInstanceKey)
-                } else {
-                    cachedInstance = base
-                    cachedInstanceDate = Date()
-                    UserDefaults.standard.set(base, forKey: instanceKey)
-                }
-                return url
+                rememberPlaybackBase(base)
+                return ResolvedStream(url: url, source: base)
             } catch {
-                if pipedInstanceList.contains(base) {
-                    cachedPipedInstance = nil
-                    cachedPipedInstanceDate = nil
-                } else if cachedInstance == base {
-                    cachedInstance = nil
-                    cachedInstanceDate = nil
-                }
+                lastError = error
+                forgetPlaybackBase(base)
             }
         }
-        throw LibraryFetchError.http(0)
-    }
-
-    // Audio playback: YouTubeKit grabs the stream straight from YouTube's
-    // InnerTube API; the instance chain is the fallback, 5 seconds each.
-    private static func pipedAudioURL(videoID: String) async throws -> URL {
-        do {
-            return try await kitAudioURL(videoID: videoID)
-        } catch {
-            return try await withFailover { base in
-                try await resolveAudioURL(videoID: videoID, base: base)
-            }
-        }
+        throw lastError
     }
 
     // Metadata and InnerTube streams straight from YouTube through YouTubeKit.
@@ -2069,20 +2124,33 @@ final class MusicStore {
         )
     }
 
-    // Picks the best native M4A audio stream YouTube's InnerTube API serves
-    // for the video, waiting out any preroll-ad delay first.
-    private static func kitAudioURL(videoID: String) async throws -> URL {
-        let url = try await withTimeout(instanceTimeout) {
-            let streams = try await YouTube(videoID: videoID).streams
-            let playable = streams.filterAudioOnly()
-                .filter { $0.fileExtension == .m4a && $0.isNativelyPlayable }
-            guard let stream = playable.highestAudioBitrateStream()
-            else { return nil as URL? }
+    // Picks the stream YouTube can serve for the video and waits out any
+    // preroll-ad delay first. The remote extractor goes first: it runs on a
+    // server but makes its HTTP requests through this device, so the URL it
+    // returns plays here without solving YouTube's signature on device, which
+    // takes far longer than the budget below allows for.
+    private nonisolated static func kitStream(videoID: String, video: Bool) async throws -> ResolvedStream {
+        try await withTimeout(innerTubeTimeout) { () async throws -> ResolvedStream in
+            let streams = try await YouTube(
+                videoID: videoID,
+                methods: [.remote, .local]
+            ).streams
+            let muxed = streams.filterVideoAndAudio()
+                .filter { $0.fileExtension == .mp4 && $0.isNativelyPlayable }
+            let stream: YouTubeKit.Stream?
+            if video {
+                stream = muxed.highestResolutionStream()
+            } else {
+                let audio = streams.filterAudioOnly()
+                    .filter { $0.fileExtension == .m4a && $0.isNativelyPlayable }
+                // A video YouTube only serves as one muxed track still plays
+                // its audio through AVPlayer, so that is the last resort.
+                stream = audio.highestAudioBitrateStream() ?? muxed.lowestResolutionStream()
+            }
+            guard let stream else { throw LibraryFetchError.http(404) }
             try await stream.waitUntilAvailable()
-            return stream.url
+            return ResolvedStream(url: stream.url, source: StreamSource.kit)
         }
-        guard let url else { throw LibraryFetchError.http(404) }
-        return url
     }
 
     private static func resolveAudioURL(videoID: String, base: String) async throws -> URL {
@@ -2139,30 +2207,6 @@ final class MusicStore {
     static func pipedVideoID(for track: Track) -> String? {
         guard track.id.hasPrefix("piped:") else { return nil }
         return String(track.id.dropFirst("piped:".count))
-    }
-
-    private static func pipedVideoStreamURL(videoID: String) async throws -> URL {
-        do {
-            return try await kitVideoStreamURL(videoID: videoID)
-        } catch {
-            return try await withFailover { base in
-                try await resolveVideoStreamURL(videoID: videoID, base: base)
-            }
-        }
-    }
-
-    private static func kitVideoStreamURL(videoID: String) async throws -> URL {
-        let url = try await withTimeout(instanceTimeout) {
-            let streams = try await YouTube(videoID: videoID).streams
-            let playable = streams.filterVideoAndAudio()
-                .filter { $0.fileExtension == .mp4 && $0.isNativelyPlayable }
-            guard let stream = playable.highestResolutionStream()
-            else { return nil as URL? }
-            try await stream.waitUntilAvailable()
-            return stream.url
-        }
-        guard let url else { throw LibraryFetchError.http(404) }
-        return url
     }
 
     private static func resolveVideoStreamURL(videoID: String, base: String) async throws -> URL {
@@ -3665,7 +3709,7 @@ final class MusicStore {
         do {
             let source: URL
             if let videoID {
-                source = try await Self.pipedAudioURL(videoID: videoID)
+                source = try await audioStream(videoID: videoID).url
             } else {
                 source = Self.streamURL(for: track)
             }
@@ -3774,6 +3818,12 @@ final class MusicStore {
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         clearPreloadedNext()
+        if let videoID = Self.pipedVideoID(for: track) {
+            // A fresh start gets every source again, so a song that failed
+            // earlier isn't stuck on its exhausted list.
+            failedStreamSources[videoID] = nil
+            streamAttempts[videoID] = nil
+        }
         resumeCheckTrackID = nil
         pendingResumeSeekTarget = nil
         resumeOfferTrackID = nil
@@ -3834,6 +3884,7 @@ final class MusicStore {
             let item = AVPlayerItem(url: streamURL)
             item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
+            observeStreamFailure(of: item, videoID: videoID, resumeAt: resumeAt, video: video)
             player.replaceCurrentItem(with: item)
             if let resumeAt { seekPlayer(toSeconds: resumeAt) }
             playAtSpeed()
@@ -3849,6 +3900,48 @@ final class MusicStore {
             } else {
                 reportError("That song can't be played right now. Try another result.", error: error)
             }
+        }
+    }
+
+    // A stream can resolve and still never play, when the signed URL answers
+    // with an error on this device. AVPlayer reports that on the item, and the
+    // song moves on to its next source instead of staying silent.
+    private func observeStreamFailure(
+        of item: AVPlayerItem,
+        videoID: String,
+        resumeAt: Double?,
+        video: Bool
+    ) {
+        itemStatusCancellable = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard status == .failed else { return }
+                Task { @MainActor in
+                    self?.handleStreamFailure(videoID: videoID, resumeAt: resumeAt, video: video)
+                }
+            }
+    }
+
+    private func handleStreamFailure(videoID: String, resumeAt: Double?, video: Bool) {
+        guard let track = currentTrack, Self.pipedVideoID(for: track) == videoID else { return }
+        guard player.currentItem?.status == .failed else { return }
+        let failedSource = resolvedAudioStreams[videoID]?.stream.source
+            ?? resolvedVideoStreams[videoID]?.stream.source
+        resolvedAudioStreams[videoID] = nil
+        resolvedVideoStreams[videoID] = nil
+        if let failedSource {
+            failedStreamSources[videoID, default: []].insert(failedSource)
+        }
+        let attempts = streamAttempts[videoID, default: 0] + 1
+        streamAttempts[videoID] = attempts
+        guard attempts < Self.maxStreamAttempts else {
+            isVideoLoading = false
+            reportError("That song can't be played right now. Try another result.", error: player.currentItem?.error)
+            return
+        }
+        player.replaceCurrentItem(with: nil)
+        Task {
+            await startPipedTrack(track: track, videoID: videoID, resumeAt: resumeAt, video: video)
         }
     }
 
@@ -3884,8 +3977,13 @@ final class MusicStore {
 
     // Stream URLs resolved ahead of time so playing a looked-up song
     // skips the API roundtrip and starts buffering immediately.
-    @ObservationIgnored private var resolvedAudioStreams: [String: (url: URL, date: Date)] = [:]
-    @ObservationIgnored private var resolvedVideoStreams: [String: (url: URL, date: Date)] = [:]
+    @ObservationIgnored private var resolvedAudioStreams: [String: (stream: ResolvedStream, date: Date)] = [:]
+    @ObservationIgnored private var resolvedVideoStreams: [String: (stream: ResolvedStream, date: Date)] = [:]
+    // Sources that already failed to give a song a stream that plays, so the
+    // next attempt asks a different one instead of the same host again.
+    @ObservationIgnored private var failedStreamSources: [String: Set<String>] = [:]
+    @ObservationIgnored private var streamAttempts: [String: Int] = [:]
+    private static let maxStreamAttempts = 5
     private static let streamResolutionTTL: TimeInterval = 600
     private var isPreloadingLookups = false
 
@@ -3904,24 +4002,44 @@ final class MusicStore {
         }
     }
 
+    // YouTubeKit first, then the instance chain, skipping any source that has
+    // already failed to give this song a stream that plays.
+    private func audioStream(videoID: String) async throws -> ResolvedStream {
+        let failed = failedStreamSources[videoID] ?? []
+        if !failed.contains(StreamSource.kit),
+           let resolved = try? await Self.kitStream(videoID: videoID, video: false) {
+            return resolved
+        }
+        return try await Self.instanceStream(videoID: videoID, video: false, excluding: failed)
+    }
+
+    private func videoStream(videoID: String) async throws -> ResolvedStream {
+        let failed = failedStreamSources[videoID] ?? []
+        if !failed.contains(StreamSource.kit),
+           let resolved = try? await Self.kitStream(videoID: videoID, video: true) {
+            return resolved
+        }
+        return try await Self.instanceStream(videoID: videoID, video: true, excluding: failed)
+    }
+
     private func cachedAudioStreamURL(videoID: String) async throws -> URL {
         if let cached = resolvedAudioStreams[videoID],
            Date().timeIntervalSince(cached.date) < Self.streamResolutionTTL {
-            return cached.url
+            return cached.stream.url
         }
-        let url = try await Self.pipedAudioURL(videoID: videoID)
-        resolvedAudioStreams[videoID] = (url, Date())
-        return url
+        let stream = try await audioStream(videoID: videoID)
+        resolvedAudioStreams[videoID] = (stream, Date())
+        return stream.url
     }
 
     private func cachedVideoStreamURL(videoID: String) async throws -> URL {
         if let cached = resolvedVideoStreams[videoID],
            Date().timeIntervalSince(cached.date) < Self.streamResolutionTTL {
-            return cached.url
+            return cached.stream.url
         }
-        let url = try await Self.pipedVideoStreamURL(videoID: videoID)
-        resolvedVideoStreams[videoID] = (url, Date())
-        return url
+        let stream = try await videoStream(videoID: videoID)
+        resolvedVideoStreams[videoID] = (stream, Date())
+        return stream.url
     }
 
     // Resolves a song's stream ahead of time when its row appears, so

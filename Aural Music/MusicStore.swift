@@ -1952,13 +1952,110 @@ final class MusicStore {
         let formatStreams: [Format]?
     }
 
-    // Search runs through Piped, with the Invidious instances kept as a
-    // fallback. Playback is resolved through YouTubeKit directly (InnerTube),
-    // with the instance chain as fallback, since Piped stream resolvers are
-    // often blocked by YouTube.
+    // Search runs straight against YouTube's InnerTube API first, then through
+    // Piped, with the Invidious instances kept as a fallback. Playback is
+    // resolved through YouTubeKit (InnerTube) with the instance chain as
+    // fallback.
     private static func pipedSearch(_ query: String) async -> [WebResult]? {
+        if let results = await innerTubeSearch(query) { return results }
         if let results = await pipedFallbackSearch(query) { return results }
         return await invidiousSearch(query)
+    }
+
+    // POST youtubei/v1/search with the public WEB client context, the same
+    // request YouTube's own site makes. Videos are read from the
+    // videoRenderer entries of the first section list.
+    private static func innerTubeSearch(_ query: String) async -> [WebResult]? {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else {
+            return nil
+        }
+        let body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ],
+            "query": query,
+            "params": "EgIQAQ%3D%3D"
+        ]
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = payload
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            var renderers: [[String: Any]] = []
+            collectVideoRenderers(in: root, into: &renderers)
+            var seen: Set<String> = []
+            let mapped = renderers.compactMap { renderer -> WebResult? in
+                guard let videoID = renderer["videoId"] as? String,
+                      seen.insert(videoID).inserted,
+                      let title = innerTubeText(renderer["title"]), !title.isEmpty
+                else { return nil }
+                let owner = (renderer["ownerText"] as? [String: Any]).flatMap(innerTubeText)
+                let channelID = ((renderer["ownerText"] as? [String: Any])?["runs"] as? [[String: Any]])?
+                    .compactMap { ($0["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any] }
+                    .compactMap { $0["browseId"] as? String }
+                    .first
+                let lengthText = innerTubeText(renderer["lengthText"]) ?? ""
+                let thumbnails = (renderer["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
+                let thumbnail = thumbnails?.last?["url"] as? String
+                return WebResult(
+                    videoID: videoID,
+                    title: title,
+                    artist: owner ?? "YouTube",
+                    duration: parseClockDuration(lengthText),
+                    thumbnailURL: thumbnail.flatMap { URL(string: $0) },
+                    channelID: channelID
+                )
+            }
+            if mapped.isEmpty { return nil }
+            return mapped
+        } catch {
+            return nil
+        }
+    }
+
+    // Walks the InnerTube response and collects every videoRenderer object.
+    private static func collectVideoRenderers(in node: Any, into found: inout [[String: Any]]) {
+        if let dictionary = node as? [String: Any] {
+            if let renderer = dictionary["videoRenderer"] as? [String: Any] {
+                found.append(renderer)
+                return
+            }
+            for value in dictionary.values {
+                collectVideoRenderers(in: value, into: &found)
+            }
+        } else if let array = node as? [Any] {
+            for value in array {
+                collectVideoRenderers(in: value, into: &found)
+            }
+        }
+    }
+
+    // Reads InnerTube text objects: {"simpleText": "..."} or {"runs": [{"text": "..."}]}.
+    private static func innerTubeText(_ node: Any?) -> String? {
+        guard let dictionary = node as? [String: Any] else { return nil }
+        if let simple = dictionary["simpleText"] as? String { return simple }
+        if let runs = dictionary["runs"] as? [[String: Any]] {
+            return runs.compactMap { $0["text"] as? String }.joined()
+        }
+        return nil
+    }
+
+    // Turns "3:33" or "1:02:03" into seconds.
+    private static func parseClockDuration(_ text: String) -> Int {
+        text.split(separator: ":")
+            .compactMap { Int($0) }
+            .reduce(0) { $0 * 60 + $1 }
     }
 
     private static func invidiousSearch(_ query: String) async -> [WebResult]? {

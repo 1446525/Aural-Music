@@ -5,6 +5,7 @@ import MediaPlayer
 import Network
 import Observation
 import UIKit
+import YouTubeKit
 
 struct Track: Codable, Identifiable, Hashable {
     let id: String
@@ -1711,12 +1712,11 @@ final class MusicStore {
         Task { await loadArtwork(for: track) }
     }
 
-    // Public YouTube front-ends, tried in order. The first that answers is remembered.
+    // Public YouTube front-ends. Search runs through Piped first and falls
+    // back to these; playback resolves through YouTubeKit and falls back to
+    // these too.
     private static let instanceList = [
-        "https://yt.chocolatemoo53.com",
-        "https://invidious.nerdvpn.de",
-        "https://inv.nadeko.net",
-        "https://pipedapi.kavin.rocks"
+        "https://yt.chocolatemoo53.com"
     ]
     private static let instanceKey = "aural.ytInstance"
     private static var cachedInstance: String?
@@ -1754,6 +1754,105 @@ final class MusicStore {
         request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
         guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200
+    }
+
+    private struct PipedSearchPayload: Decodable {
+        let items: [PipedSearchItem]
+    }
+
+    private struct PipedSearchItem: Decodable {
+        let url: String?
+        let title: String?
+        let uploaderName: String?
+        let uploaderUrl: String?
+        let duration: Int?
+        let thumbnail: String?
+    }
+
+    // Piped front-ends, the primary search provider and also a playback
+    // fallback behind YouTubeKit and the Invidious instances.
+    private static let pipedInstanceList = [
+        "https://pipedapi.ducks.party",
+        "https://api.piped.private.coffee"
+    ]
+    private static let pipedInstanceKey = "aural.pipedInstance"
+    private static var cachedPipedInstance: String?
+    private static var cachedPipedInstanceDate: Date?
+
+    private static func workingPipedInstance() async -> String? {
+        if let cachedPipedInstance,
+           let cachedPipedInstanceDate,
+           Date().timeIntervalSince(cachedPipedInstanceDate) < 300 {
+            return cachedPipedInstance
+        }
+        let preferred = UserDefaults.standard.string(forKey: pipedInstanceKey)
+        let ordered = preferred.map { [$0] + pipedInstanceList.filter { $0 != $0 } } ?? pipedInstanceList
+        for base in ordered {
+            if await pipedInstanceAnswers(base) {
+                cachedPipedInstance = base
+                cachedPipedInstanceDate = Date()
+                UserDefaults.standard.set(base, forKey: pipedInstanceKey)
+                return base
+            }
+        }
+        cachedPipedInstance = nil
+        cachedPipedInstanceDate = nil
+        return nil
+    }
+
+    private static func pipedInstanceAnswers(_ base: String) async -> Bool {
+        guard let url = URL(string: "\(base)/search?q=a&filter=videos") else { return false }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+        return (response as? HTTPURLResponse)?.statusCode == 200
+    }
+
+    private static func pipedFallbackSearch(_ query: String) async -> [WebResult]? {
+        guard let base = await workingPipedInstance() else { return nil }
+        var components = URLComponents(string: "\(base)/search")!
+        components.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "filter", value: "videos")
+        ]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            let payload = try JSONDecoder().decode(PipedSearchPayload.self, from: data)
+            var seen: Set<String> = []
+            let mapped = payload.items.compactMap { item -> WebResult? in
+                guard let title = item.title, !title.isEmpty,
+                      let videoId = Self.videoID(fromWatchPath: item.url ?? ""),
+                      seen.insert(videoId).inserted else { return nil }
+                let channelID = (item.uploaderUrl ?? "")
+                    .split(separator: "/")
+                    .last
+                    .map(String.init)
+                return WebResult(
+                    videoID: videoId,
+                    title: title,
+                    artist: item.uploaderName ?? "YouTube",
+                    duration: item.duration ?? 0,
+                    thumbnailURL: item.thumbnail.flatMap { URL(string: $0) },
+                    channelID: channelID
+                )
+            }
+            if mapped.isEmpty { return nil }
+            UserDefaults.standard.set(base, forKey: pipedInstanceKey)
+            return mapped
+        } catch {
+            return nil
+        }
+    }
+
+    private static func videoID(fromWatchPath path: String) -> String? {
+        guard let components = URLComponents(string: path) else { return nil }
+        return components.queryItems?.first(where: { $0.name == "v" })?.value
     }
 
     private struct RemoteSearchItem: Decodable {
@@ -1799,7 +1898,16 @@ final class MusicStore {
         let formatStreams: [Format]?
     }
 
+    // Search runs through Piped, with the Invidious instances kept as a
+    // fallback. Playback is resolved through YouTubeKit directly (InnerTube),
+    // with the instance chain as fallback, since Piped stream resolvers are
+    // often blocked by YouTube.
     private static func pipedSearch(_ query: String) async -> [WebResult]? {
+        if let results = await pipedFallbackSearch(query) { return results }
+        return await invidiousSearch(query)
+    }
+
+    private static func invidiousSearch(_ query: String) async -> [WebResult]? {
         guard let base = await workingInstance() else { return nil }
         var components = URLComponents(string: "\(base)/api/v1/search")!
         components.queryItems = [
@@ -1838,11 +1946,147 @@ final class MusicStore {
         }
     }
 
-    private static func pipedAudioURL(videoID: String) async throws -> URL {
-        guard let base = await workingInstance() else {
-            throw LibraryFetchError.http(0)
+    // A song load gets this long on one instance before the next takes over.
+    private static let instanceTimeout: TimeInterval = 5
+
+    // Runs work with a hard cap; past the cap it throws as a timeout so the
+    // caller can move on to the next instance.
+    private static func withTimeout<T: Sendable>(
+        _ seconds: TimeInterval,
+        _ work: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T?.self) { group in
+            group.addTask { try await work() }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    return nil
+                } catch {
+                    return nil
+                }
+            }
+            let first = try await group.next()!
+            group.cancelAll()
+            guard let result = first else { throw LibraryFetchError.http(408) }
+            return result
         }
-        guard let url = URL(string: "\(base)/api/v1/videos/\(videoID)") else {
+    }
+
+    private struct PipedStreams: Decodable {
+        struct Stream: Decodable {
+            let url: String?
+            let mimeType: String?
+            let bitrate: Int?
+            let itag: Int?
+            let videoOnly: Bool?
+        }
+
+        let audioStreams: [Stream]?
+        let videoStreams: [Stream]?
+    }
+
+    // Piped instances answer /streams/{id}, Invidious ones /api/v1/videos/{id}.
+    private static func videoPageURL(base: String, videoID: String) -> URL? {
+        if pipedInstanceList.contains(base) {
+            return URL(string: "\(base)/streams/\(videoID)")
+        }
+        return URL(string: "\(base)/api/v1/videos/\(videoID)")
+    }
+
+    // The instances a song load can use: the remembered Invidious instance
+    // first, then the rest, then the Piped instances as a last resort.
+    private static func orderedPlaybackBases() -> [String] {
+        let preferred = UserDefaults.standard.string(forKey: instanceKey)
+        let invidious = preferred.map { [$0] + instanceList.filter { $0 != $0 } } ?? instanceList
+        return invidious + pipedInstanceList
+    }
+
+    // Tries each instance in order. A load that fails or exceeds
+    // `instanceTimeout` on one instance switches to the next automatically,
+    // and a success is remembered so later loads start on the working host.
+    private static func withFailover(
+        _ attempt: @escaping @Sendable (String) async throws -> URL
+    ) async throws -> URL {
+        for base in orderedPlaybackBases() {
+            do {
+                let url = try await withTimeout(instanceTimeout) {
+                    try await attempt(base)
+                }
+                if pipedInstanceList.contains(base) {
+                    cachedPipedInstance = base
+                    cachedPipedInstanceDate = Date()
+                    UserDefaults.standard.set(base, forKey: pipedInstanceKey)
+                } else {
+                    cachedInstance = base
+                    cachedInstanceDate = Date()
+                    UserDefaults.standard.set(base, forKey: instanceKey)
+                }
+                return url
+            } catch {
+                if pipedInstanceList.contains(base) {
+                    cachedPipedInstance = nil
+                    cachedPipedInstanceDate = nil
+                } else if cachedInstance == base {
+                    cachedInstance = nil
+                    cachedInstanceDate = nil
+                }
+            }
+        }
+        throw LibraryFetchError.http(0)
+    }
+
+    // Audio playback: YouTubeKit grabs the stream straight from YouTube's
+    // InnerTube API; the instance chain is the fallback, 5 seconds each.
+    private static func pipedAudioURL(videoID: String) async throws -> URL {
+        do {
+            return try await kitAudioURL(videoID: videoID)
+        } catch {
+            return try await withFailover { base in
+                try await resolveAudioURL(videoID: videoID, base: base)
+            }
+        }
+    }
+
+    // Metadata and InnerTube streams straight from YouTube through YouTubeKit.
+    struct InnerTubeVideoInfo {
+        let title: String
+        let thumbnailURL: URL?
+        let streams: [YouTubeKit.Stream]
+    }
+
+    // Fetches the video's InnerTube metadata (title, thumbnail) together with
+    // the available streams in one pass. YouTubeKit 0.4.12's public metadata
+    // doesn't include the channel name, so the artist stays whatever the
+    // search results carried.
+    private static func kitVideoInfo(videoID: String) async throws -> InnerTubeVideoInfo {
+        let video = YouTube(videoID: videoID)
+        let streams = try await video.streams
+        let metadata = try? await video.metadata
+        return InnerTubeVideoInfo(
+            title: metadata?.title ?? "",
+            thumbnailURL: metadata?.thumbnail?.url,
+            streams: streams
+        )
+    }
+
+    // Picks the best native M4A audio stream YouTube's InnerTube API serves
+    // for the video, waiting out any preroll-ad delay first.
+    private static func kitAudioURL(videoID: String) async throws -> URL {
+        let url = try await withTimeout(instanceTimeout) {
+            guard let stream = try await YouTube(videoID: videoID).streams
+                .filterAudioOnly()
+                .filter { $0.fileExtension == .m4a && $0.isNativelyPlayable }
+                .highestAudioBitrateStream()
+            else { return nil as URL? }
+            try await stream.waitUntilAvailable()
+            return stream.url
+        }
+        guard let url else { throw LibraryFetchError.http(404) }
+        return url
+    }
+
+    private static func resolveAudioURL(videoID: String, base: String) async throws -> URL {
+        guard let url = videoPageURL(base: base, videoID: videoID) else {
             throw LibraryFetchError.http(0)
         }
         var request = URLRequest(url: url)
@@ -1851,6 +2095,26 @@ final class MusicStore {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        if pipedInstanceList.contains(base) {
+            let decoded = try JSONDecoder().decode(PipedStreams.self, from: data)
+            let audio = (decoded.audioStreams ?? []).filter { stream in
+                guard let value = stream.url, URL(string: value) != nil else { return false }
+                let kind = stream.mimeType ?? ""
+                return kind.hasPrefix("audio/mp4") || stream.itag == 140 || stream.itag == 139
+            }
+            let sorted = audio.sorted { ($0.bitrate ?? 0) > ($1.bitrate ?? 0) }
+            // Muxed MP4 carries both tracks, which AVPlayer can always play.
+            let muxed = (decoded.videoStreams ?? []).filter {
+                ($0.videoOnly ?? true) == false && ($0.mimeType ?? "").hasPrefix("video/mp4")
+            }
+            guard let best = sorted.first ?? muxed.first,
+                  let value = best.url,
+                  let streamURL = URL(string: value)
+            else {
+                throw LibraryFetchError.http(404)
+            }
+            return streamURL
         }
         let decoded = try JSONDecoder().decode(RemoteVideo.self, from: data)
         let formats = (decoded.adaptiveFormats ?? []) + (decoded.formatStreams ?? [])
@@ -1878,10 +2142,31 @@ final class MusicStore {
     }
 
     private static func pipedVideoStreamURL(videoID: String) async throws -> URL {
-        guard let base = await workingInstance() else {
-            throw LibraryFetchError.http(0)
+        do {
+            return try await kitVideoStreamURL(videoID: videoID)
+        } catch {
+            return try await withFailover { base in
+                try await resolveVideoStreamURL(videoID: videoID, base: base)
+            }
         }
-        guard let url = URL(string: "\(base)/api/v1/videos/\(videoID)") else {
+    }
+
+    private static func kitVideoStreamURL(videoID: String) async throws -> URL {
+        let url = try await withTimeout(instanceTimeout) {
+            guard let stream = try await YouTube(videoID: videoID).streams
+                .filterVideoAndAudio()
+                .filter { $0.fileExtension == .mp4 && $0.isNativelyPlayable }
+                .highestResolutionStream()
+            else { return nil as URL? }
+            try await stream.waitUntilAvailable()
+            return stream.url
+        }
+        guard let url else { throw LibraryFetchError.http(404) }
+        return url
+    }
+
+    private static func resolveVideoStreamURL(videoID: String, base: String) async throws -> URL {
+        guard let url = videoPageURL(base: base, videoID: videoID) else {
             throw LibraryFetchError.http(0)
         }
         var request = URLRequest(url: url)
@@ -1890,6 +2175,21 @@ final class MusicStore {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw LibraryFetchError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        if pipedInstanceList.contains(base) {
+            let decoded = try JSONDecoder().decode(PipedStreams.self, from: data)
+            // Muxed streams carry both audio and video, which AVPlayer needs.
+            let muxed = (decoded.videoStreams ?? []).filter {
+                ($0.videoOnly ?? true) == false && ($0.mimeType ?? "").hasPrefix("video/mp4")
+            }
+            let sorted = muxed.sorted { ($0.bitrate ?? 0) > ($1.bitrate ?? 0) }
+            guard let best = sorted.first ?? muxed.first,
+                  let value = best.url,
+                  let streamURL = URL(string: value)
+            else {
+                throw LibraryFetchError.http(404)
+            }
+            return streamURL
         }
         let decoded = try JSONDecoder().decode(RemoteVideo.self, from: data)
         // Muxed streams carry both audio and video, which AVPlayer needs.
@@ -4229,6 +4529,18 @@ final class MusicStore {
                 persistWebArtwork()
             }
             recordArtworkStatus(trackID: track.id, status: "Remote artwork loaded", artworkURL: remote.url)
+        } else if let videoID = Self.pipedVideoID(for: track),
+                  let info = try? await Self.kitVideoInfo(videoID: videoID),
+                  let thumbnail = info.thumbnailURL,
+                  let remote = await Self.downloadImage(from: thumbnail.absoluteString) {
+            image = remote
+            webArtworkURLs[track.id] = thumbnail
+            persistWebArtwork()
+            recordArtworkStatus(
+                trackID: track.id,
+                status: "YouTubeKit thumbnail loaded",
+                artworkURL: thumbnail.absoluteString
+            )
         } else {
             recordArtworkStatus(trackID: track.id, status: "No artwork image found")
         }

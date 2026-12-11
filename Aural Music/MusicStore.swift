@@ -4132,6 +4132,11 @@ final class MusicStore {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_()[]"))
         var cleaned = track.id.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
         guard !cleaned.isEmpty else { return "\(track.id.hashValue).mp3" }
+        // Archive ids carry the item and the file name, which can run past
+        // the file system's limit on a single name.
+        if cleaned.count > 120 {
+            cleaned = String(cleaned.prefix(120))
+        }
         if pipedVideoID(for: track) != nil {
             cleaned += ".m4a"
         } else if let location = archiveLocation(for: track) {

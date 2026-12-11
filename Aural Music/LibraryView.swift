@@ -9,6 +9,7 @@ struct LibraryView: View {
     @State private var draftName = ""
     @State private var isShowingAISettings = false
     @State private var isImportingPlaylist = false
+    @State private var isShowingPlaylistMerge = false
     @State private var songSort: SongSort = .title
 
     var body: some View {
@@ -54,6 +55,13 @@ struct LibraryView: View {
                                 isImportingPlaylist = true
                             } label: {
                                 Label("Import playlist", systemImage: "square.and.arrow.down")
+                            }
+                            if store.playlists.count >= 2 {
+                                Button {
+                                    isShowingPlaylistMerge = true
+                                } label: {
+                                    Label("Merge playlists", systemImage: "arrow.triangle.merge")
+                                }
                             }
                         } label: {
                             Image(systemName: "plus")
@@ -124,6 +132,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $isImportingPlaylist) {
             ImportPlaylistView(store: store)
+        }
+        .sheet(isPresented: $isShowingPlaylistMerge) {
+            MergePlaylistsView(store: store)
         }
         .alert("Rename playlist", isPresented: Binding(
             get: { renamingPlaylistID != nil },

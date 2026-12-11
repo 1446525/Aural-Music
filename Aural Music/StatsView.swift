@@ -23,6 +23,7 @@ struct StatsView: View {
                             .foregroundStyle(AuralPalette.muted)
                     }
 
+                    weeklyRecapCard
                     weekCard
                     topArtistsCard
                     mostPlayedCard
@@ -87,6 +88,102 @@ struct StatsView: View {
             .accessibilityLabel("Stats options")
         }
         .padding(.top, 6)
+    }
+
+    private var weeklyRecapCard: some View {
+        let recap = store.weeklyListeningRecap
+        let thisWeekMinutes = Int((recap.currentWeekSeconds / 60).rounded())
+        let lastWeekMinutes = Int((recap.previousWeekSeconds / 60).rounded())
+        let difference = thisWeekMinutes - lastWeekMinutes
+
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AuralPalette.coral)
+                Text("Weekly recap")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+
+            recapRow(
+                symbol: "person.fill",
+                label: "Top artist",
+                value: recap.topArtist ?? "No artist data yet"
+            )
+            recapRow(
+                symbol: "music.note",
+                label: "Top song",
+                value: recap.topSong?.title ?? "No song data yet",
+                detail: recap.topSong?.artist
+            )
+
+            Rectangle()
+                .fill(AuralPalette.elevated)
+                .frame(height: 1)
+
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("THIS WEEK")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1)
+                        .foregroundStyle(AuralPalette.muted)
+                    Text("\(thisWeekMinutes) min")
+                        .font(.system(size: 22, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("LAST WEEK")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1)
+                        .foregroundStyle(AuralPalette.muted)
+                    Text("\(lastWeekMinutes) min")
+                        .font(.system(size: 22, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+            }
+
+            Text(
+                difference > 0
+                    ? "\(difference) min more than last week"
+                    : difference < 0
+                        ? "\(-difference) min less than last week"
+                        : "Same total as last week"
+            )
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(AuralPalette.muted)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AuralPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func recapRow(symbol: String, label: String, value: String, detail: String? = nil) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(AuralPalette.coral)
+                .frame(width: 36, height: 36)
+                .background(AuralPalette.elevated, in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label.uppercased())
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(AuralPalette.muted)
+                Text(value)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if let detail {
+                    Text(detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(AuralPalette.muted)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     private var weekCard: some View {

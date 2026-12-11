@@ -75,6 +75,28 @@ struct NowPlayingView: View {
                     timeLabels
                         .padding(.horizontal, 20)
 
+                    if let resumePosition = store.longTrackResumePosition {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Resumed at \(timeString(resumePosition))")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(AuralPalette.muted)
+                            Button {
+                                store.restartLongTrackFromBeginning()
+                            } label: {
+                                Label("Restart from beginning", systemImage: "backward.end.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(AuralPalette.coral)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Starts this track again from the beginning.")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 20)
+                        .padding(.top, 10)
+                    }
+
                     transportControls
                         .padding(.top, 10)
 
@@ -281,6 +303,13 @@ struct NowPlayingView: View {
         )
     }
 
+    private var crossfadeBinding: Binding<Int> {
+        Binding(
+            get: { store.crossfadeDuration },
+            set: { store.setCrossfadeDuration($0) }
+        )
+    }
+
     private var speedOptions: [Double] {
         [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     }
@@ -290,7 +319,7 @@ struct NowPlayingView: View {
     }
 
     private var secondaryControls: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
                 withAnimation(.snappy) { store.toggleShuffle() }
             } label: {
@@ -334,6 +363,29 @@ struct NowPlayingView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Playback speed")
+
+            Spacer()
+
+            Menu {
+                Picker("Crossfade", selection: crossfadeBinding) {
+                    Text("Off").tag(0)
+                    ForEach(1...12, id: \.self) { seconds in
+                        Text("\(seconds) seconds").tag(seconds)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(store.crossfadeDuration == 0 ? "Off" : "\(store.crossfadeDuration)s")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                }
+                .foregroundStyle(store.crossfadeDuration == 0 ? AuralPalette.muted : AuralPalette.coral)
+                .frame(minWidth: 48, height: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Crossfade")
+            .accessibilityValue(store.crossfadeDuration == 0 ? "Off" : "\(store.crossfadeDuration) seconds")
 
             Spacer()
 

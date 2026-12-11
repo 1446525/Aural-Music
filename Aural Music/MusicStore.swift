@@ -4,6 +4,7 @@ import Foundation
 import MediaPlayer
 import Network
 import Observation
+import UIKit
 
 struct Track: Codable, Identifiable, Hashable {
     let id: String
@@ -47,6 +48,13 @@ struct DayStat: Identifiable {
     let seconds: Double
 
     var id: Date { date }
+}
+
+struct WeeklyListeningRecap {
+    let topArtist: String?
+    let topSong: Track?
+    let currentWeekSeconds: Double
+    let previousWeekSeconds: Double
 }
 
 struct ArtistStat: Identifiable {
@@ -133,9 +141,18 @@ final class MusicStore {
     private static let playlistsKey = "aural.playlists"
     private static let recentsKey = "aural.recents"
     private static let downloadsKey = "aural.downloads"
+    private static let longTrackResumeKey = "aural.longTrackResume.v1"
+    private static let crossfadeDurationKey = "aural.crossfadeDuration.v1"
 
-    let player = AVPlayer()
+    private(set) var player = AVPlayer()
+    @ObservationIgnored private var standbyPlayer = AVPlayer()
     let discovery = DiscoveryEngine()
+    var crossfadeDuration = 0
+    private var isCrossfading = false
+    @ObservationIgnored private var activeCrossfadeDuration: Double?
+    @ObservationIgnored private var activeCrossfadeStart: Double?
+    @ObservationIgnored private var crossfadeTimeObserver: Any?
+    @ObservationIgnored private var crossfadeSuppressedForTrackID: String?
 
     var tracks: [Track] = []
     var aiDiagnostics: [AIDiagnosticEntry] = []
@@ -158,6 +175,19 @@ final class MusicStore {
     var progress = 0.0
     var trackDuration = 0.0
     var playbackAnchorDate = Date()
+    private var resumeOfferTrackID: String?
+    private var resumeOfferPosition: Double?
+    @ObservationIgnored private var longTrackResumePositions: [String: Double] = [:]
+    @ObservationIgnored private var resumeCheckTrackID: String?
+    @ObservationIgnored private var pendingResumeSeekTarget: Double?
+    @ObservationIgnored private var lastResumeSaveTrackID: String?
+    @ObservationIgnored private var lastResumeSaveDate = Date.distantPast
+    @ObservationIgnored private var backgroundObserver: NSObjectProtocol?
+
+    var longTrackResumePosition: Double? {
+        guard resumeOfferTrackID == currentTrack?.id else { return nil }
+        return resumeOfferPosition
+    }
 
     var currentTrack: Track? {
         guard let queueIndex, queue.indices.contains(queueIndex) else { return nil }
@@ -166,6 +196,7 @@ final class MusicStore {
 
     private var statusCancellable: AnyCancellable?
     private var timeObserver: Any?
+    @ObservationIgnored private var playbackObserverGeneration = UUID()
     private var endObserver: NSObjectProtocol?
     private let networkMonitor = NWPathMonitor()
     private var isCurrentlyReachable = true
@@ -180,6 +211,8 @@ final class MusicStore {
         // Start playing as soon as enough is buffered instead of waiting
         // for a long stall-free stretch.
         player.automaticallyWaitsToMinimizeStalling = false
+        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
+        crossfadeDuration = min(max(UserDefaults.standard.integer(forKey: Self.crossfadeDurationKey), 0), 12)
 
         if let data = UserDefaults.standard.data(forKey: Self.favoritesKey),
            let saved = try? JSONDecoder().decode([Track].self, from: data) {
@@ -217,6 +250,10 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([Download].self, from: data) {
             downloads = saved.filter { Self.downloadFileExists(named: $0.fileName) }
         }
+        if let data = UserDefaults.standard.data(forKey: Self.longTrackResumeKey),
+           let saved = try? JSONDecoder().decode([String: Double].self, from: data) {
+            longTrackResumePositions = saved
+        }
         if let data = UserDefaults.standard.data(forKey: Self.trackAddedAtKey),
            let saved = try? JSONDecoder().decode([String: Date].self, from: data) {
             trackAddedAt = saved
@@ -235,6 +272,10 @@ final class MusicStore {
            let saved = try? JSONDecoder().decode([String: Double].self, from: data) {
             dailyListenedSeconds = saved
         }
+        if let data = UserDefaults.standard.data(forKey: Self.dailyTrackListenedKey),
+           let saved = try? JSONDecoder().decode([String: [String: Double]].self, from: data) {
+            dailyTrackListenedSeconds = saved
+        }
         if let data = UserDefaults.standard.data(forKey: Self.recommendationsKey),
            let saved = try? JSONDecoder().decode([WebResult].self, from: data) {
             recommendations = Self.removingDuplicates(saved)
@@ -246,18 +287,14 @@ final class MusicStore {
         aiDiagnostics = Self.savedAIDiagnostics()
         webArtworkURLs = Self.savedWebArtwork()
 
-        statusCancellable = player.publisher(for: \.timeControlStatus)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                self?.isPlaying = status == .playing
-            }
-
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+        observeActivePlayer()
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
             queue: .main
-        ) { [weak self] time in
+        ) { [weak self] _ in
             Task { @MainActor in
-                self?.updateProgress(currentTime: time.seconds)
+                self?.saveCurrentPlaybackPosition(force: true)
             }
         }
 
@@ -265,10 +302,43 @@ final class MusicStore {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
             Task { @MainActor in
-                self?.handleTrackEnd()
+                self?.handleTrackEnd(endedItem: notification.object as? AVPlayerItem)
             }
+        }
+    }
+
+    private func observeActivePlayer() {
+        let generation = UUID()
+        playbackObserverGeneration = generation
+        statusCancellable = player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                Task { @MainActor in
+                    guard let self, self.playbackObserverGeneration == generation else { return }
+                    self.isPlaying = status == .playing
+                }
+            }
+
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            Task { @MainActor in
+                guard let self, self.playbackObserverGeneration == generation else { return }
+                self.updateProgress(currentTime: time.seconds)
+            }
+        }
+    }
+
+    private func stopObservingActivePlayer() {
+        playbackObserverGeneration = UUID()
+        statusCancellable?.cancel()
+        statusCancellable = nil
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
         }
     }
 
@@ -1871,6 +1941,25 @@ final class MusicStore {
         return playlist
     }
 
+    func mergePlaylists(_ playlistIDs: [Playlist.ID], named name: String) -> Playlist? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = playlistIDs.compactMap { playlistID in
+            playlists.first { $0.id == playlistID }
+        }
+        guard !trimmed.isEmpty,
+              selected.count >= 2,
+              Set(selected.map(\.id)).count == selected.count else { return nil }
+
+        var seenTrackIDs: Set<Track.ID> = []
+        let mergedTrackIDs = selected
+            .flatMap(\.trackIDs)
+            .filter { seenTrackIDs.insert($0).inserted }
+        let merged = Playlist(id: UUID().uuidString, name: trimmed, trackIDs: mergedTrackIDs)
+        playlists.append(merged)
+        persistPlaylists()
+        return merged
+    }
+
     func renamePlaylist(_ id: Playlist.ID, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = playlists.firstIndex(where: { $0.id == id }) else { return }
@@ -2101,12 +2190,14 @@ final class MusicStore {
     private static let lookupsKey = "aural.lookups"
     private static let listenedSecondsKey = "aural.listenedSeconds"
     private static let dailyListenedKey = "aural.dailyListened"
+    private static let dailyTrackListenedKey = "aural.dailyTrackListened.v1"
 
     var playCounts: [String: Int] = [:]
     var recentLookups: [String] = []
     var lastWebQuery = ""
     var listenedSeconds: [String: Double] = [:]
     var dailyListenedSeconds: [String: Double] = [:]
+    var dailyTrackListenedSeconds: [String: [String: Double]] = [:]
     @ObservationIgnored private var lastPlayedTime: Double = 0
     @ObservationIgnored private var listenedSincePersist: Double = 0
 
@@ -2121,6 +2212,56 @@ final class MusicStore {
             guard let date = calendar.date(byAdding: .day, value: -offset, to: startOfToday) else { return nil }
             return DayStat(date: date, seconds: dailyListenedSeconds[Self.dayKey(date)] ?? 0)
         }
+    }
+
+    var weeklyListeningRecap: WeeklyListeningRecap {
+        let calendar = Calendar.current
+        let now = Date()
+        let currentInterval = calendar.dateInterval(of: .weekOfYear, for: now)
+            ?? DateInterval(start: calendar.startOfDay(for: now), duration: 7 * 24 * 60 * 60)
+        let previousStart = calendar.date(byAdding: .weekOfYear, value: -1, to: currentInterval.start)
+            ?? currentInterval.start.addingTimeInterval(-7 * 24 * 60 * 60)
+        let currentDays = Self.dayKeys(in: currentInterval)
+        let previousDays = Self.dayKeys(in: DateInterval(start: previousStart, end: currentInterval.start))
+        let currentWeekSeconds = currentDays.reduce(0.0) { $0 + (dailyListenedSeconds[$1] ?? 0) }
+        let previousWeekSeconds = previousDays.reduce(0.0) { $0 + (dailyListenedSeconds[$1] ?? 0) }
+
+        var secondsByTrack: [String: Double] = [:]
+        for day in currentDays {
+            for (trackID, seconds) in dailyTrackListenedSeconds[day] ?? [:] {
+                secondsByTrack[trackID, default: 0] += seconds
+            }
+        }
+
+        var tracksByID: [String: Track] = [:]
+        for track in tracks + recentTracks + pipedTracks + queue {
+            tracksByID[track.id] = track
+        }
+        let rankedTracks = secondsByTrack.compactMap { trackID, seconds -> (Track, Double)? in
+            guard let track = tracksByID[trackID] else { return nil }
+            return (Self.cleanedDisplayTrack(track), seconds)
+        }.sorted { left, right in
+            if left.1 != right.1 { return left.1 > right.1 }
+            return left.0.title.localizedCaseInsensitiveCompare(right.0.title) == .orderedAscending
+        }
+
+        var secondsByArtist: [String: Double] = [:]
+        for (track, seconds) in rankedTracks {
+            let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !artist.isEmpty, artist != "Unknown artist" else { continue }
+            secondsByArtist[artist, default: 0] += seconds
+        }
+        let topArtist = secondsByArtist.sorted { left, right in
+            if left.value != right.value { return left.value > right.value }
+            return left.key.localizedCaseInsensitiveCompare(right.key) == .orderedAscending
+        }.first?.key
+
+        return WeeklyListeningRecap(
+            topArtist: topArtist,
+            topSong: rankedTracks.first?.0,
+            currentWeekSeconds: currentWeekSeconds,
+            previousWeekSeconds: previousWeekSeconds
+        )
     }
 
     var topArtistStats: [ArtistStat] {
@@ -2155,10 +2296,13 @@ final class MusicStore {
     func resetListeningStats() {
         listenedSeconds = [:]
         dailyListenedSeconds = [:]
+        dailyTrackListenedSeconds = [:]
         playCounts = [:]
         lastPlayedTime = 0
+        listenedSincePersist = 0
         persistListenedSeconds()
         persistDailyListened()
+        persistDailyTrackListened()
         persistPlayCounts()
     }
 
@@ -2172,6 +2316,18 @@ final class MusicStore {
 
     private static func dayKey(_ date: Date) -> String {
         dayKeyFormatter.string(from: date)
+    }
+
+    private static func dayKeys(in interval: DateInterval) -> [String] {
+        let calendar = Calendar.current
+        var day = calendar.startOfDay(for: interval.start)
+        var keys: [String] = []
+        while day < interval.end {
+            keys.append(dayKey(day))
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return keys
     }
 
     var artists: [Artist] {
@@ -2223,17 +2379,25 @@ final class MusicStore {
         let delta = currentTime - lastPlayedTime
         guard delta > 0, delta < 10 else { return }
         listenedSeconds[track.id, default: 0] += delta
-        dailyListenedSeconds[Self.dayKey(Date()), default: 0] += delta
+        let day = Self.dayKey(Date())
+        dailyListenedSeconds[day, default: 0] += delta
+        dailyTrackListenedSeconds[day, default: [:]][track.id, default: 0] += delta
         listenedSincePersist += delta
         guard listenedSincePersist >= 15 else { return }
         listenedSincePersist = 0
         persistListenedSeconds()
         persistDailyListened()
+        persistDailyTrackListened()
     }
 
     private func persistDailyListened() {
         guard let data = try? JSONEncoder().encode(dailyListenedSeconds) else { return }
         UserDefaults.standard.set(data, forKey: Self.dailyListenedKey)
+    }
+
+    private func persistDailyTrackListened() {
+        guard let data = try? JSONEncoder().encode(dailyTrackListenedSeconds) else { return }
+        UserDefaults.standard.set(data, forKey: Self.dailyTrackListenedKey)
     }
 
     private func persistListenedSeconds() {
@@ -2875,6 +3039,7 @@ final class MusicStore {
     private var shuffleBaseQueue: [Track]?
 
     func play(_ track: Track, from list: [Track]) {
+        saveCurrentPlaybackPosition(force: true)
         isRadioOn = false
         radioSeedTrack = nil
         clearPreloadedNext()
@@ -3092,6 +3257,7 @@ final class MusicStore {
     }
 
     func cycleRepeatMode() {
+        if !isCrossfading { clearPreloadedNext() }
         switch repeatMode {
         case .off: repeatMode = .all
         case .all: repeatMode = .one
@@ -3104,6 +3270,7 @@ final class MusicStore {
             play(track, from: tracks.contains(where: { $0.id == track.id }) ? tracks : [track])
             return
         }
+        if !isCrossfading { clearPreloadedNext() }
         queue.removeAll { $0.id == track.id }
         let index = min(queueIndex + 1, queue.count)
         queue.insert(track, at: index)
@@ -3118,6 +3285,7 @@ final class MusicStore {
             play(track, from: tracks.contains(where: { $0.id == track.id }) ? tracks : [track])
             return
         }
+        if !isCrossfading { clearPreloadedNext() }
         queue.append(track)
         shuffleBaseQueue = nil
     }
@@ -3126,6 +3294,7 @@ final class MusicStore {
         let current = queueIndex.flatMap { queue.indices.contains($0) ? queue[$0] : nil }
         let removing = offsets.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
         guard !removing.contains(where: { $0.id == current?.id }) else { return }
+        if !isCrossfading { clearPreloadedNext() }
         for index in offsets.sorted(by: >) where queue.indices.contains(index) {
             queue.remove(at: index)
         }
@@ -3134,6 +3303,7 @@ final class MusicStore {
         }
         if queue.isEmpty {
             queueIndex = nil
+            cancelCrossfade()
             player.pause()
         }
         shuffleBaseQueue = nil
@@ -3141,6 +3311,8 @@ final class MusicStore {
 
     func jumpToQueueItem(_ track: Track) {
         guard let index = queue.firstIndex(where: { $0.id == track.id }) else { return }
+        saveCurrentPlaybackPosition(force: true)
+        clearPreloadedNext()
         queueIndex = index
         startCurrentTrack()
     }
@@ -3159,7 +3331,7 @@ final class MusicStore {
         let base = (queueIndex ?? -1) + 1
         queue.move(fromOffsets: IndexSet(source.map { $0 + base }), toOffset: destination + base)
         shuffleBaseQueue = nil
-        clearPreloadedNext()
+        if !isCrossfading { clearPreloadedNext() }
     }
 
     // MARK: Downloads
@@ -3299,8 +3471,14 @@ final class MusicStore {
         return size > 0 ? size : nil
     }
 
-    private func startCurrentTrack(withPreloaded item: AVPlayerItem? = nil) {
+    private func startCurrentTrack() {
         guard let track = currentTrack else { return }
+        clearPreloadedNext()
+        resumeCheckTrackID = nil
+        pendingResumeSeekTarget = nil
+        resumeOfferTrackID = nil
+        resumeOfferPosition = nil
+        crossfadeSuppressedForTrackID = nil
         recordListen(track)
         lastPlayedTime = 0
         progress = 0
@@ -3308,14 +3486,7 @@ final class MusicStore {
         if Self.pipedVideoID(for: track) == nil {
             isVideoMode = false
         }
-        if let item {
-            setUpAudioSession()
-            setUpRemoteCommands()
-            player.replaceCurrentItem(with: item)
-            playAtSpeed()
-        } else {
-            loadCurrentSource()
-        }
+        loadCurrentSource()
         updateNowPlayingInfo()
     }
 
@@ -3485,7 +3656,10 @@ final class MusicStore {
 
     func togglePlayback() {
         if player.timeControlStatus == .playing {
+            crossfadeSuppressedForTrackID = currentTrack?.id
+            cancelCrossfade()
             player.pause()
+            saveCurrentPlaybackPosition(force: true)
         } else if player.currentItem != nil {
             playAtSpeed()
         } else if let first = queue.first ?? tracks.first {
@@ -3497,6 +3671,14 @@ final class MusicStore {
     // MARK: Playback speed
 
     var playbackSpeed = 1.0
+
+    func setCrossfadeDuration(_ seconds: Int) {
+        let duration = min(max(seconds, 0), 12)
+        guard crossfadeDuration != duration else { return }
+        crossfadeDuration = duration
+        UserDefaults.standard.set(duration, forKey: Self.crossfadeDurationKey)
+        if duration == 0 { cancelCrossfade() }
+    }
 
     func setPlaybackSpeed(_ speed: Double) {
         playbackSpeed = speed
@@ -3517,6 +3699,8 @@ final class MusicStore {
 
     func skipToNext() {
         guard let queueIndex else { return }
+        cancelCrossfade()
+        saveCurrentPlaybackPosition(force: true)
         discovery.recordFeedback(.skip)
         if queueIndex + 1 < queue.count {
             advanceTo(index: queueIndex + 1)
@@ -3534,13 +3718,15 @@ final class MusicStore {
     }
 
     private func advanceTo(index: Int) {
-        let next = queue.indices.contains(index) ? queue[index] : nil
-        let preloaded = preloadedNext
-        preloadedNext = nil
-        queueIndex = index
-        if let next, let preloaded, preloaded.trackID == next.id {
-            startCurrentTrack(withPreloaded: preloaded.item)
+        guard queue.indices.contains(index) else { return }
+        let next = queue[index]
+        if let preloaded = preloadedNext,
+           preloaded.trackID == next.id,
+           standbyPlayer.currentItem === preloaded.item {
+            promotePreparedTrack(at: index, crossfadeDuration: nil)
         } else {
+            clearPreloadedNext()
+            queueIndex = index
             startCurrentTrack()
         }
     }
@@ -3554,26 +3740,197 @@ final class MusicStore {
 
     private var preloadedNext: PreloadedTrack?
     private var isPreloadingNext = false
+    @ObservationIgnored private var preloadGeneration = UUID()
 
     private func clearPreloadedNext() {
+        if isCrossfading { cancelCrossfade() }
+        preloadGeneration = UUID()
         preloadedNext = nil
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyPlayer.volume = 1
     }
 
     private func maintainGaplessPreload() {
-        guard trackDuration > 0 else { return }
+        guard !isCrossfading, trackDuration > 0 else { return }
         let remaining = trackDuration - progress * trackDuration
-        guard remaining < 10, remaining > 0 else { return }
+        let preloadLead = max(10, Double(crossfadeDuration) + 2)
+        guard remaining < preloadLead, remaining > 0 else { return }
         Task { await preloadNextTrack() }
     }
 
     private func preloadNextTrack() async {
-        guard preloadedNext == nil, !isPreloadingNext, let next = nextUpcomingTrack() else { return }
+        guard !isCrossfading,
+              preloadedNext == nil,
+              !isPreloadingNext,
+              let next = nextUpcomingTrack() else { return }
         isPreloadingNext = true
+        let generation = preloadGeneration
         defer { isPreloadingNext = false }
         let item = await makePlayerItem(for: next)
-        guard let item else { return }
-        guard nextUpcomingTrack()?.id == next.id else { return }
+        guard let item,
+              preloadGeneration == generation,
+              !isCrossfading,
+              nextUpcomingTrack()?.id == next.id else { return }
+        standbyPlayer.replaceCurrentItem(with: item)
+        standbyPlayer.preroll(atRate: Float(playbackSpeed), completionHandler: { _ in })
         preloadedNext = PreloadedTrack(trackID: next.id, item: item)
+    }
+
+    private func promotePreparedTrack(at index: Int, crossfadeDuration: Double?) {
+        guard queue.indices.contains(index),
+              let preloaded = preloadedNext,
+              preloaded.trackID == queue[index].id,
+              standbyPlayer.currentItem === preloaded.item else {
+            clearPreloadedNext()
+            queueIndex = index
+            startCurrentTrack()
+            return
+        }
+
+        let outgoingTrackID = currentTrack?.id
+        saveCurrentPlaybackPosition(force: true)
+        if crossfadeDuration != nil, let outgoingTrackID {
+            clearLongTrackResume(for: outgoingTrackID)
+        }
+        let outgoingPlayer = player
+        stopObservingActivePlayer()
+        player = standbyPlayer
+        standbyPlayer = outgoingPlayer
+        preloadedNext = nil
+        queueIndex = index
+        resumeCheckTrackID = nil
+        pendingResumeSeekTarget = nil
+        resumeOfferTrackID = nil
+        resumeOfferPosition = nil
+        crossfadeSuppressedForTrackID = nil
+        lastPlayedTime = 0
+        progress = 0
+        trackDuration = 0
+        recordListen(queue[index])
+        if Self.pipedVideoID(for: queue[index]) == nil {
+            isVideoMode = false
+        }
+        setUpAudioSession()
+        setUpRemoteCommands()
+
+        if let crossfadeDuration {
+            isCrossfading = true
+            activeCrossfadeDuration = crossfadeDuration
+            let startTime = player.currentTime().seconds
+            activeCrossfadeStart = startTime.isFinite ? startTime : 0
+            player.volume = 0
+            standbyPlayer.volume = 1
+            player.playImmediately(atRate: Float(playbackSpeed))
+        } else {
+            isCrossfading = false
+            activeCrossfadeDuration = nil
+            activeCrossfadeStart = nil
+            player.volume = 1
+            standbyPlayer.pause()
+            standbyPlayer.replaceCurrentItem(with: nil)
+            standbyPlayer.volume = 1
+            player.playImmediately(atRate: Float(playbackSpeed))
+        }
+
+        observeActivePlayer()
+        if crossfadeDuration != nil {
+            observeCrossfadeProgress()
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func nextUpcomingIndex() -> Int? {
+        guard let queueIndex else { return nil }
+        if queueIndex + 1 < queue.count { return queueIndex + 1 }
+        if repeatMode == .all, !queue.isEmpty, !isShuffled { return 0 }
+        return nil
+    }
+
+    private func maintainCrossfade(currentTime: Double) {
+        guard crossfadeDuration > 0,
+              !isCrossfading,
+              !isVideoMode,
+              repeatMode != .one,
+              let currentTrack,
+              crossfadeSuppressedForTrackID != currentTrack.id,
+              let nextIndex = nextUpcomingIndex(),
+              let preloaded = preloadedNext,
+              preloaded.trackID == queue[nextIndex].id,
+              standbyPlayer.currentItem === preloaded.item,
+              standbyPlayer.currentItem?.status == .readyToPlay,
+              player.currentItem?.status == .readyToPlay else { return }
+
+        let remaining = trackDuration - currentTime
+        let nextDuration = preloaded.item.duration.seconds
+        let selectedDuration = Double(crossfadeDuration)
+        let incomingTrackLimit = nextDuration.isFinite && nextDuration > 0
+            ? nextDuration / 2
+            : selectedDuration
+        let fadeDuration = min(selectedDuration, min(incomingTrackLimit, remaining))
+        guard remaining > 0, fadeDuration > 0, remaining <= selectedDuration else { return }
+        if nextDuration.isFinite,
+           nextDuration > 600,
+           let savedPosition = longTrackResumePositions[preloaded.trackID],
+           savedPosition > nextDuration / 2,
+           savedPosition < nextDuration {
+            return
+        }
+        promotePreparedTrack(at: nextIndex, crossfadeDuration: fadeDuration)
+    }
+
+    private func observeCrossfadeProgress() {
+        guard crossfadeTimeObserver == nil else { return }
+        crossfadeTimeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            Task { @MainActor in
+                self?.updateCrossfade(currentTime: time.seconds)
+            }
+        }
+    }
+
+    private func updateCrossfade(currentTime: Double) {
+        guard isCrossfading,
+              let start = activeCrossfadeStart,
+              let duration = activeCrossfadeDuration,
+              duration > 0,
+              currentTime.isFinite else { return }
+        let fraction = min(max((currentTime - start) / duration, 0), 1)
+        player.volume = Float(sin(fraction * .pi / 2))
+        standbyPlayer.volume = Float(cos(fraction * .pi / 2))
+        if fraction >= 1 { finishCrossfade() }
+    }
+
+    private func finishCrossfade() {
+        guard isCrossfading else { return }
+        if let crossfadeTimeObserver {
+            player.removeTimeObserver(crossfadeTimeObserver)
+            self.crossfadeTimeObserver = nil
+        }
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyPlayer.volume = 1
+        player.volume = 1
+        isCrossfading = false
+        activeCrossfadeDuration = nil
+        activeCrossfadeStart = nil
+    }
+
+    private func cancelCrossfade() {
+        guard isCrossfading else { return }
+        if let crossfadeTimeObserver {
+            player.removeTimeObserver(crossfadeTimeObserver)
+            self.crossfadeTimeObserver = nil
+        }
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyPlayer.volume = 1
+        player.volume = 1
+        isCrossfading = false
+        activeCrossfadeDuration = nil
+        activeCrossfadeStart = nil
     }
 
     private func nextUpcomingTrack() -> Track? {
@@ -3620,12 +3977,16 @@ final class MusicStore {
             errorMessage = "There isn't a previous track in this queue yet."
             return
         }
+        saveCurrentPlaybackPosition(force: true)
+        clearPreloadedNext()
         self.queueIndex = queueIndex - 1
         startCurrentTrack()
     }
 
     func seek(to fraction: Double) {
         guard trackDuration > 0 else { return }
+        crossfadeSuppressedForTrackID = currentTrack?.id
+        cancelCrossfade()
         let seconds = min(max(fraction, 0), 1) * trackDuration
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
         progress = min(max(fraction, 0), 1)
@@ -3646,7 +4007,10 @@ final class MusicStore {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self else { return }
+                self.crossfadeSuppressedForTrackID = self.currentTrack?.id
+                self.cancelCrossfade()
                 self.player.pause()
+                self.saveCurrentPlaybackPosition(force: true)
                 self.sleepTimerEnd = nil
                 self.updateNowPlayingInfo()
             }
@@ -3665,9 +4029,13 @@ final class MusicStore {
     var isLoadingLyrics = false
     private var lyricsTrackKey = ""
 
-    func loadLyricsIfNeeded(for track: Track, duration: Double) {
+    private func lyricsKey(for track: Track) -> String {
         let display = Self.cleanedDisplayTrack(track)
-        let key = "\(track.id)|\(display.title)|\(display.artist)"
+        return "\(track.id)|\(display.title)|\(display.artist)"
+    }
+
+    func loadLyricsIfNeeded(for track: Track, duration: Double) {
+        let key = lyricsKey(for: track)
         guard lyricsTrackKey != key else { return }
         lyricsTrackKey = key
         lyrics = nil
@@ -3677,6 +4045,7 @@ final class MusicStore {
             guard lyricsTrackKey == key else { return }
             lyrics = result
             isLoadingLyrics = false
+            updateNowPlayingInfo()
         }
     }
 
@@ -3973,6 +4342,54 @@ final class MusicStore {
         return UIImage(data: data)
     }
 
+    // MARK: Long-track resume
+
+    private func saveCurrentPlaybackPosition(force: Bool = false) {
+        guard let track = currentTrack,
+              let item = player.currentItem else { return }
+        let duration = trackDuration > 0 ? trackDuration : item.duration.seconds
+        guard duration.isFinite, duration > 600 else { return }
+
+        let now = Date()
+        if !force,
+           lastResumeSaveTrackID == track.id,
+           now.timeIntervalSince(lastResumeSaveDate) < 5 {
+            return
+        }
+        let position = min(max(pendingResumeSeekTarget ?? progress * duration, 0), duration)
+        longTrackResumePositions[track.id] = position
+        if let data = try? JSONEncoder().encode(longTrackResumePositions) {
+            UserDefaults.standard.set(data, forKey: Self.longTrackResumeKey)
+        }
+        lastResumeSaveTrackID = track.id
+        lastResumeSaveDate = now
+    }
+
+    private func clearLongTrackResume(for trackID: String) {
+        if resumeOfferTrackID == trackID {
+            resumeOfferTrackID = nil
+            resumeOfferPosition = nil
+        }
+        guard longTrackResumePositions.removeValue(forKey: trackID) != nil else { return }
+        if let data = try? JSONEncoder().encode(longTrackResumePositions) {
+            UserDefaults.standard.set(data, forKey: Self.longTrackResumeKey)
+        }
+    }
+
+    func restartLongTrackFromBeginning() {
+        guard let track = currentTrack, resumeOfferTrackID == track.id else { return }
+        crossfadeSuppressedForTrackID = track.id
+        cancelCrossfade()
+        player.seek(to: .zero)
+        progress = 0
+        playbackAnchorDate = Date()
+        pendingResumeSeekTarget = 0
+        clearLongTrackResume(for: track.id)
+        lastResumeSaveTrackID = track.id
+        lastResumeSaveDate = Date()
+        updateNowPlayingInfo()
+    }
+
     // MARK: Observers
 
     private func updateProgress(currentTime: Double) {
@@ -3981,20 +4398,52 @@ final class MusicStore {
               item.duration.seconds.isFinite,
               item.duration.seconds > 0
         else { return }
-        trackDuration = item.duration.seconds
-        progress = min(max(currentTime / item.duration.seconds, 0), 1)
+        let duration = item.duration.seconds
+        trackDuration = duration
+
+        if let target = pendingResumeSeekTarget, abs(currentTime - target) > 1 {
+            return
+        }
+        pendingResumeSeekTarget = nil
+
+        if let track = currentTrack, resumeCheckTrackID != track.id {
+            resumeCheckTrackID = track.id
+            if duration > 600,
+               let savedPosition = longTrackResumePositions[track.id],
+               savedPosition > duration / 2,
+               savedPosition < duration {
+                resumeOfferTrackID = track.id
+                resumeOfferPosition = savedPosition
+                pendingResumeSeekTarget = savedPosition
+                progress = savedPosition / duration
+                playbackAnchorDate = Date()
+                player.seek(to: CMTime(seconds: savedPosition, preferredTimescale: 600))
+                updateNowPlayingInfo()
+                return
+            }
+            clearLongTrackResume(for: track.id)
+        }
+
+        progress = min(max(currentTime / duration, 0), 1)
         playbackAnchorDate = Date()
         recordListenedTime(currentTime)
         updateNowPlayingInfo()
         maintainRadio()
         maintainGaplessPreload()
         if let track = currentTrack {
-            loadLyricsIfNeeded(for: track, duration: item.duration.seconds)
+            loadLyricsIfNeeded(for: track, duration: duration)
+            saveCurrentPlaybackPosition()
         }
+        maintainCrossfade(currentTime: currentTime)
     }
 
-    private func handleTrackEnd() {
-        guard let queueIndex else { return }
+    private func handleTrackEnd(endedItem: AVPlayerItem?) {
+        guard let endedItem,
+              endedItem === player.currentItem,
+              let queueIndex else { return }
+        if let track = currentTrack {
+            clearLongTrackResume(for: track.id)
+        }
         if repeatMode == .one {
             player.seek(to: .zero)
             progress = 0
@@ -4084,6 +4533,15 @@ final class MusicStore {
         }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = progress * trackDuration
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? playbackSpeed : 0.0
+        // MediaPlayer has no custom subtitle key; the artist slot is the
+        // supported secondary line shown beneath the title on the lock screen.
+        if let track = currentTrack,
+           lyricsTrackKey == lyricsKey(for: track),
+           case .some(.synced(let lines)) = lyrics,
+           trackDuration > 0,
+           let activeLine = lines.last(where: { $0.time <= progress * trackDuration + 0.05 }) {
+            info[MPMediaItemPropertyArtist] = activeLine.text
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

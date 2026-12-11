@@ -1715,10 +1715,10 @@ final class MusicStore {
         let task = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            let results = await Self.pipedSearch(query)
+            let results = await Self.searchEverywhere(query)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let results else {
+                guard !results.isEmpty else {
                     self.webResults = []
                     if !self.isCurrentlyReachable {
                         self.connectivityIssue = true
@@ -1748,15 +1748,263 @@ final class MusicStore {
 
     func play(_ result: WebResult) {
         saveSearch(lastWebQuery)
-        let track = Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+        let track = Self.track(for: result)
         if let thumbnail = result.thumbnailURL {
             webArtworkURLs[track.id] = thumbnail
             persistWebArtwork()
         }
         artworkImages.removeValue(forKey: track.id)
-        let list = webResults.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
+        let list = webResults.map { Self.track(for: $0) }
         play(track, from: list.isEmpty ? [track] : list)
         Task { await loadArtwork(for: track) }
+    }
+
+    // MARK: Free catalogues
+
+    // Audius and the Internet Archive both serve a plain audio file behind a
+    // public URL, so a track from either needs no stream resolution step: the
+    // track id carries the whole address.
+    private static let audiusTrackPrefix = "audius:"
+    private static let archiveTrackPrefix = "archive:"
+
+    static func audiusTrackID(for track: Track) -> String? {
+        guard track.id.hasPrefix(audiusTrackPrefix) else { return nil }
+        return String(track.id.dropFirst(audiusTrackPrefix.count))
+    }
+
+    static func archiveLocation(for track: Track) -> (identifier: String, file: String)? {
+        guard track.id.hasPrefix(archiveTrackPrefix) else { return nil }
+        let path = track.id.dropFirst(archiveTrackPrefix.count)
+        guard let separator = path.firstIndex(of: "/") else { return nil }
+        let identifier = String(path[path.startIndex..<separator])
+        let file = String(path[path.index(after: separator)...])
+        guard !identifier.isEmpty, !file.isEmpty else { return nil }
+        return (identifier, file)
+    }
+
+    // The track a search result stands for, whichever catalogue it came from.
+    static func track(for result: WebResult) -> Track {
+        let carriesSource = result.videoID.hasPrefix(audiusTrackPrefix)
+            || result.videoID.hasPrefix(archiveTrackPrefix)
+        let id = carriesSource ? result.videoID : "piped:\(result.videoID)"
+        return Track(id: id, title: result.title, artist: result.artist)
+    }
+
+    // A search result's YouTube id, or nil for the other catalogues.
+    static func videoID(for result: WebResult) -> String? {
+        let carriesSource = result.videoID.hasPrefix(audiusTrackPrefix)
+            || result.videoID.hasPrefix(archiveTrackPrefix)
+        return carriesSource ? nil : result.videoID
+    }
+
+    // Library files live in the private GitHub repo and need its token;
+    // the catalogues must never be handed that header.
+    static func isLibraryTrack(_ track: Track) -> Bool {
+        pipedVideoID(for: track) == nil
+            && audiusTrackID(for: track) == nil
+            && archiveLocation(for: track) == nil
+    }
+
+    static func streamOptions(for track: Track) -> [String: Any] {
+        isLibraryTrack(track) ? [httpHeaderFieldsKey: githubHeaders()] : [:]
+    }
+
+    private static func searchEverywhere(_ query: String) async -> [WebResult] {
+        async let youTube = pipedSearch(query)
+        async let catalogues = catalogueSearch(query)
+        return removingDuplicates((await youTube ?? []) + (await catalogues))
+    }
+
+    private static func catalogueSearch(_ query: String) async -> [WebResult] {
+        async let audius = audiusSearch(query)
+        async let archive = archiveSearch(query)
+        return await audius + archive
+    }
+
+    private static func audiusSearch(_ query: String) async -> [WebResult] {
+        var components = URLComponents(string: "https://api.audius.co/v1/tracks/search")!
+        components.queryItems = [
+            URLQueryItem(name: "query", value: query),
+            URLQueryItem(name: "app_name", value: "Aural"),
+            URLQueryItem(name: "limit", value: "20")
+        ]
+        guard let url = components.url else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let payload = try? JSONDecoder().decode(AudiusSearchPayload.self, from: data)
+        else { return [] }
+        var seen: Set<String> = []
+        return payload.data.compactMap { item -> WebResult? in
+            guard let title = item.title, !title.isEmpty,
+                  !item.id.isEmpty,
+                  seen.insert(item.id).inserted else { return nil }
+            let artwork = item.artwork?.large ?? item.artwork?.small
+            let artist = item.user?.name ?? ""
+            return WebResult(
+                videoID: "\(audiusTrackPrefix)\(item.id)",
+                title: title,
+                artist: artist.isEmpty ? "Audius" : artist,
+                duration: item.duration ?? 0,
+                thumbnailURL: artwork.flatMap { URL(string: $0) }
+            )
+        }
+    }
+
+    // The archive holds items, not songs, so each hit costs one more request
+    // to find the audio file inside it.
+    private static func archiveSearch(_ query: String) async -> [WebResult] {
+        guard let term = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
+            return []
+        }
+        let address = "https://archive.org/advancedsearch.php"
+            + "?q=title%3A%28\(term)%29%20AND%20mediatype%3A%28audio%29"
+            + "&fl%5B%5D=identifier&fl%5B%5D=title"
+            + "&sort%5B%5D=downloads&sort%5B%5D=desc"
+            + "&rows=6&page=1&output=json"
+        guard let url = URL(string: address) else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let payload = try? JSONDecoder().decode(ArchiveSearchPayload.self, from: data)
+        else { return [] }
+        let docs = payload.response.docs.prefix(6)
+        guard !docs.isEmpty else { return [] }
+        return await withTaskGroup(of: (Int, WebResult?).self) { group in
+            for (index, doc) in docs.enumerated() {
+                group.addTask {
+                    (index, await archiveTrack(identifier: doc.identifier, itemTitle: doc.title))
+                }
+            }
+            var collected: [(Int, WebResult)] = []
+            for await (index, result) in group {
+                if let result { collected.append((index, result)) }
+            }
+            return collected.sorted { $0.0 < $1.0 }.map { $0.1 }
+        }
+    }
+
+    private static func archiveTrack(identifier: String, itemTitle: String?) async -> WebResult? {
+        guard let url = URL(string: "https://archive.org/metadata/\(identifier)") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Aural/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let payload = try? JSONDecoder().decode(ArchiveMetadataPayload.self, from: data)
+        else { return nil }
+        guard let file = payload.playableFile else { return nil }
+
+        let metadataTitle = payload.metadata?.title
+        let fallbackTitle = metadataTitle ?? itemTitle
+        let title = fallbackTitle.flatMap { $0.isEmpty ? nil : $0 } ?? file.title ?? file.name
+        let creator = payload.metadata?.creator?.value ?? ""
+        let seconds = Int(Double(file.length?.value ?? "") ?? 0)
+        return WebResult(
+            videoID: "\(archiveTrackPrefix)\(identifier)/\(file.name)",
+            title: title,
+            artist: creator.isEmpty ? "Internet Archive" : creator,
+            duration: max(seconds, 0),
+            thumbnailURL: URL(string: "https://archive.org/services/img/\(identifier)")
+        )
+    }
+
+    private struct AudiusSearchPayload: Decodable {
+        struct Artwork: Decodable {
+            let small: String?
+            let large: String?
+
+            enum CodingKeys: String, CodingKey {
+                case small = "150x150"
+                case large = "480x480"
+            }
+        }
+
+        struct User: Decodable {
+            let name: String?
+        }
+
+        struct Item: Decodable {
+            let id: String
+            let title: String?
+            let duration: Int?
+            let artwork: Artwork?
+            let user: User?
+        }
+
+        let data: [Item]
+    }
+
+    private struct ArchiveSearchPayload: Decodable {
+        struct Response: Decodable {
+            struct Doc: Decodable {
+                let identifier: String
+                let title: String?
+            }
+
+            let docs: [Doc]
+        }
+
+        let response: Response
+    }
+
+    private struct ArchiveMetadataPayload: Decodable {
+        struct File: Decodable {
+            let name: String
+            let title: String?
+            let length: FlexibleText?
+            let source: String?
+            let isPrivate: String?
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case title
+                case length
+                case source
+                case isPrivate = "private"
+            }
+        }
+
+        struct Metadata: Decodable {
+            let title: String?
+            let creator: FlexibleCreator?
+        }
+
+        let files: [File]?
+        let metadata: Metadata?
+
+        // Archive items hold artwork, derivatives and metadata files besides
+        // the audio, and an item can be access-restricted, in which case every
+        // file is private and can't be streamed.
+        var playableFile: File? {
+            let audio = (files ?? []).filter { file in
+                let name = file.name.lowercased()
+                guard (name.hasSuffix(".mp3") || name.hasSuffix(".m4a")),
+                      !name.hasPrefix("_") else { return false }
+                return file.isPrivate != "true"
+            }
+            return audio.first { $0.source == "original" } ?? audio.first
+        }
+    }
+
+    // The archive sends a creator as either one name or a list of them.
+    private struct FlexibleCreator: Decodable {
+        let value: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let string = try? container.decode(String.self) {
+                value = string
+            } else if let list = try? container.decode([String].self) {
+                value = list.joined(separator: ", ")
+            } else {
+                value = ""
+            }
+        }
     }
 
     // Public YouTube front-ends. Search runs through Piped first and falls
@@ -1933,6 +2181,8 @@ final class MusicStore {
             if let string = try? container.decode(String.self) {
                 value = string
             } else if let number = try? container.decode(Int.self) {
+                value = String(number)
+            } else if let number = try? container.decode(Double.self) {
                 value = String(number)
             } else {
                 value = ""
@@ -3297,8 +3547,9 @@ final class MusicStore {
 
     func play(_ result: WebResult, from list: [WebResult]) {
         saveSearch(lastWebQuery)
-        let tracks = list.map { Track(id: "piped:\($0.videoID)", title: $0.title, artist: $0.artist) }
-        guard let track = tracks.first(where: { $0.id == "piped:\(result.videoID)" }) else { return }
+        let tracks = list.map { Self.track(for: $0) }
+        let playing = Self.track(for: result)
+        guard let track = tracks.first(where: { $0.id == playing.id }) else { return }
         if let thumbnail = result.thumbnailURL {
             webArtworkURLs[track.id] = thumbnail
             persistWebArtwork()
@@ -3817,7 +4068,9 @@ final class MusicStore {
             }
             var request = URLRequest(url: source)
             request.timeoutInterval = 120
-            if videoID == nil, let token = ApiKeyManager.shared.get(key: Self.tokenKey), !token.isEmpty {
+            if Self.isLibraryTrack(track),
+               let token = ApiKeyManager.shared.get(key: Self.tokenKey),
+               !token.isEmpty {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
             let size = try await Self.fetchFile(request: request, to: destination) { [weak self] fraction in
@@ -3865,6 +4118,11 @@ final class MusicStore {
         guard !cleaned.isEmpty else { return "\(track.id.hashValue).mp3" }
         if pipedVideoID(for: track) != nil {
             cleaned += ".m4a"
+        } else if let location = archiveLocation(for: track) {
+            let suffix = (location.file as NSString).pathExtension.lowercased()
+            cleaned += suffix.isEmpty ? ".mp3" : ".\(suffix)"
+        } else if audiusTrackID(for: track) != nil {
+            cleaned += ".mp3"
         }
         return cleaned
     }
@@ -3962,7 +4220,7 @@ final class MusicStore {
             }
         } else {
             isVideoMode = false
-            let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
+            let asset = AVURLAsset(url: Self.streamURL(for: track), options: Self.streamOptions(for: track))
             let item = AVPlayerItem(asset: asset)
             item.audioTimePitchAlgorithm = .varispeed
             item.preferredForwardBufferDuration = 30
@@ -4091,7 +4349,9 @@ final class MusicStore {
 
     func preloadLookupResults(_ results: [WebResult]) {
         guard isCurrentlyReachable, !isPreloadingLookups else { return }
-        let candidates = results.prefix(5).filter { resolvedAudioStreams[$0.videoID] == nil }
+        let candidates = results.prefix(5).filter {
+            Self.videoID(for: $0) != nil && resolvedAudioStreams[$0.videoID] == nil
+        }
         guard !candidates.isEmpty else { return }
         isPreloadingLookups = true
         Task {
@@ -4163,9 +4423,32 @@ final class MusicStore {
     }
 
     static func streamURL(for track: Track) -> URL {
+        if let audiusID = audiusTrackID(for: track) {
+            // The public API answers with a redirect to a freshly signed file.
+            var components = URLComponents(string: "https://api.audius.co")!
+            components.path = "/v1/tracks/\(audiusID)/stream"
+            components.queryItems = [URLQueryItem(name: "app_name", value: "Aural")]
+            return components.url!
+        }
+        if let location = archiveLocation(for: track) {
+            var components = URLComponents(string: "https://archive.org/download")!
+            components.path += "/\(location.identifier)/\(location.file)"
+            return components.url!
+        }
         var components = URLComponents(string: "https://raw.githubusercontent.com/\(repoOwner)/\(repoName)/\(branch)/\(musicFolder)")!
         components.path += "/\(track.id)"
         return components.url!
+    }
+
+    // Where the song lives, for sharing it.
+    static func shareURL(for track: Track) -> URL? {
+        if let videoID = pipedVideoID(for: track) {
+            return URL(string: "https://youtu.be/\(videoID)")
+        }
+        if let location = archiveLocation(for: track) {
+            return URL(string: "https://archive.org/details/\(location.identifier)")
+        }
+        return nil
     }
 
     static func githubHeaders() -> [String: String] {
@@ -4486,7 +4769,7 @@ final class MusicStore {
                 return nil
             }
         }
-        let asset = AVURLAsset(url: Self.streamURL(for: track), options: [Self.httpHeaderFieldsKey: Self.githubHeaders()])
+        let asset = AVURLAsset(url: Self.streamURL(for: track), options: Self.streamOptions(for: track))
         _ = try? await asset.load(.isPlayable)
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .varispeed
@@ -4592,7 +4875,7 @@ final class MusicStore {
 
     private static func embeddedMetadata(for track: Track) async -> (title: String?, artist: String?, lyrics: String?) {
         guard pipedVideoID(for: track) == nil else { return (nil, nil, nil) }
-        let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
+        let asset = AVURLAsset(url: streamURL(for: track), options: streamOptions(for: track))
         guard let metadata = try? await asset.load(.metadata) else { return (nil, nil, nil) }
         var title: String?
         var artist: String?
@@ -4772,7 +5055,7 @@ final class MusicStore {
 
     private static func embeddedArtwork(for track: Track) async -> UIImage? {
         guard pipedVideoID(for: track) == nil else { return nil }
-        let asset = AVURLAsset(url: streamURL(for: track), options: [httpHeaderFieldsKey: githubHeaders()])
+        let asset = AVURLAsset(url: streamURL(for: track), options: streamOptions(for: track))
         guard let metadata = try? await asset.load(.metadata) else { return nil }
         for item in metadata where item.commonKey?.rawValue == AVMetadataKey.commonKeyArtwork.rawValue {
             if let data = try? await item.load(.dataValue), let image = UIImage(data: data) {

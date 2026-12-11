@@ -357,8 +357,8 @@ struct SongRow: View {
     }
 
     private func shareItem(for track: Track) -> String {
-        if let videoID = MusicStore.pipedVideoID(for: track) {
-            return "https://youtu.be/\(videoID)"
+        if let url = MusicStore.shareURL(for: track) {
+            return url.absoluteString
         }
         return "\(track.title) — \(track.artist)"
     }

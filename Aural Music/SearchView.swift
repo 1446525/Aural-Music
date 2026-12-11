@@ -201,7 +201,7 @@ struct SearchView: View {
     private var onlineResults: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("From YouTube")
+                Text("Songs online")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(.white)
                 if store.isLoadingWebResults {
@@ -217,7 +217,7 @@ struct SearchView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(AuralPalette.muted)
                 } else if store.webSearchFailed {
-                    Text("The YouTube search didn't answer. Try again in a moment.")
+                    Text("The song search didn't answer. Try again in a moment.")
                         .font(.system(size: 13))
                         .foregroundStyle(AuralPalette.muted)
                 } else {
@@ -257,11 +257,18 @@ struct WebResultRow: View {
     let result: WebResult
 
     private var isCurrent: Bool {
-        store.currentTrack?.id == "piped:\(result.videoID)"
+        store.currentTrack?.id == track.id
     }
 
     private var track: Track {
-        Track(id: "piped:\(result.videoID)", title: result.title, artist: result.artist)
+        MusicStore.track(for: result)
+    }
+
+    // Where an online result comes from, shown only for the free catalogues.
+    private var sourceName: String? {
+        if result.videoID.hasPrefix("audius:") { return "Audius" }
+        if result.videoID.hasPrefix("archive:") { return "Archive" }
+        return nil
     }
 
     private var isDownloaded: Bool {
@@ -338,6 +345,15 @@ struct WebResultRow: View {
             }
 
             Spacer(minLength: 0)
+
+            if let sourceName {
+                Text(sourceName)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AuralPalette.coral)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(AuralPalette.coral.opacity(0.15), in: Capsule())
+            }
 
             if result.duration > 0 {
                 Text(durationLabel)
